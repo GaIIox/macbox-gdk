@@ -425,8 +425,9 @@ memory account: led=[foot=25575 int=10762 intc=5238 … gfx=16379 …] … cache
   - In the logged runs, 86 % of BCPack requests and 77 % of zlib requests repeated an earlier key.
 - **Mass evictions → the per-frame caps.** The `reap=` and eviction fields showed single frames releasing
   2,484–8,216 textures, with 20–58 ms of cleanup in that frame. Neither the release queue nor the eviction pass
-  had a per-frame bound. With the caps, cleanup inside long frames stayed at or below 10.5 ms in a 16-minute run
-  and 18.3 ms in a run of over an hour.
+  had a per-frame bound. With the caps, cleanup inside long frames stayed at or below 10.5 ms in a 16-minute run.
+  In a 94-minute run it did not: 55 of 366 long frames spent more than 10.5 ms on cleanup, up to 48.1 ms. The
+  caps bound how many objects one frame releases, not how long that takes.
 
 ## 8. The additions
 
@@ -458,7 +459,7 @@ means no effect in that column was looked for.
 | 8.3 Decode cache (`MACBOX_DSTORAGE_MEMCACHE*`) | not measured in isolation | not measured in isolation | decode time inside long frames down: BCPack 127 → 46 ms, zlib 233 → 142 ms per long frame (not a strict pair). Long frames per minute not reduced | costs about 3 GiB (its two caps) |
 | 8.4 Mip follow (`MACBOX_TEX_FOLLOW_MIN`) | — | — | one pair over the same route (driving and aims), background-tool bursts excluded: long frames 43 → 17, time in them 7.0 → 2.4 s, worst 742 → 363 ms. Confounders in 8.4 | — |
 | 8.5 Unnamed-texture rule (`MACBOX_TEX_SKIP_UNNAMED`) | not measured in isolation | first-upload bytes at the first aim 1,675 → 158 MiB (−91 %). A shorter aim hitch was **not** shown | — | — |
-| 8.6 Per-frame caps (`MACBOX_REAP_MAX_PER_FRAME`, `MACBOX_EVICT_MAX_PER_PASS`, `MACBOX_RES_REMOVE_LAZY`, `MACBOX_HELD_LIMIT_MIB`) | not shown (only different sessions compared) | — | cleanup inside long frames ≤10.5 ms in a 16-minute run and ≤18.3 ms in a run of over an hour (20–58 ms before) | holds back up to 3.2 GiB of releases at a time |
+| 8.6 Per-frame caps (`MACBOX_REAP_MAX_PER_FRAME`, `MACBOX_EVICT_MAX_PER_PASS`, `MACBOX_RES_REMOVE_LAZY`, `MACBOX_HELD_LIMIT_MIB`) | not shown (only different sessions compared) | — | cleanup inside long frames ≤10.5 ms in a 16-minute run; in a 94-minute run 55 of 366 long frames were above that, up to 48.1 ms (20–58 ms before) | holds back up to 3.2 GiB of releases at a time |
 | Instrumentation (section 7) | — | — | — | — |
 
 ### 8.2 Deferred residency updates
@@ -578,9 +579,13 @@ means no effect in that column was looked for.
 - **Builds.** The play stack. In the 16-minute run the heartbeat probe was on. In the longer run the GPU profiler
   was on.
 - **Measured effect.**
-  - Cleanup time inside long frames was at most 10.5 ms in the 16-minute run and 18.3 ms in a run of over an hour.
+  - Cleanup time inside long frames was at most 10.5 ms in the 16-minute run.
+  - In the 94-minute run, 55 of 366 long frames spent more than 10.5 ms on cleanup, up to 48.1 ms. That is about
+    the same rate per minute as an earlier session without the caps. The time went to span eviction's lock hold,
+    to the capped releases themselves (2,000 objects took 30–36 ms) and to the texture scan.
+  - So the caps bound the number of objects handled per frame, not the time, and a shorter cleanup in play is
+    not shown.
   - Up to 3.2 GiB of releases was held back at a time.
-  - No large release caused a cleanup spike.
   - In 3 minutes of fast driving in the 16-minute run there were 1.7 long frames per minute, none of 130 ms or
     more, and the worst was 124 ms. Earlier sessions without the caps, on other stretches, had about 6–12 per
     minute and worst frames of 149–277 ms. Those are different sessions and stretches, so this comparison is not
