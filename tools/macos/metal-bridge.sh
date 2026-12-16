@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 18
+#define ABI 19
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -967,7 +967,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint count0, fps_chars, count1, pad1;\n"
     "    uchar chars[64];\n"
     "};\n"
-    "constant uchar kHudGlyphs[26][7] = {\n"
+    "constant uchar kHudGlyphs[27][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -994,6 +994,7 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11},\n" // 23: A
     "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
     "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 25: G
+    "    {0x11,0x11,0x11,0x15,0x15,0x1B,0x11},\n" // 26: W
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
@@ -1009,7 +1010,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
     "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 26u) return false;\n"
+    "    if (g >= 27u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
@@ -1045,14 +1046,15 @@ static NSString *const PRESENT_SOURCE = @
     "    return bg;\n"
     "}\n";
 
+/* The overlay and the live controls it names, as the last present was given
+   them (the in-game hotkeys change them). */
+static int hud_on = 1;
+static unsigned hud_cap_hz;
+static u64 hud_wait_ms = ~0ull;
+
 static int fps_overlay_enabled(void)
 {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("MACBOX_METAL_FPS_OVERLAY");
-        on = (!e || strcmp(e, "0") != 0) ? 1 : 0;
-    }
-    return on;
+    return hud_on;
 }
 
 static int present_stretch_enabled(void)
@@ -1085,6 +1087,7 @@ static uint8_t hud_char_code(char ch)
     case 'A': return 23;
     case 'M': return 24;
     case 'G': return 25;
+    case 'W': return 26;
     default:  return 11;
     }
 }
@@ -1182,6 +1185,15 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         snprintf(row1, sizeof(row1), "CPU  --%% | RAM %4.1fG", r);
     } else {
         snprintf(row1, sizeof(row1), "CPU  --%% | RAM --.-G");
+    }
+
+    if (hud_cap_hz) {
+        size_t n = strlen(row0);
+        snprintf(row0 + n, sizeof(row0) - n, " | CAP %u", hud_cap_hz);
+    }
+    if (hud_wait_ms != ~0ull) {
+        size_t n = strlen(row1);
+        snprintf(row1 + n, sizeof(row1) - n, " | W %u", (unsigned)(hud_wait_ms > 999 ? 999 : hud_wait_ms));
     }
 
     memset(hud, 0, sizeof(*hud));
@@ -1495,10 +1507,13 @@ static void present_fit_rect(
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns; };
+struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, hud, cap_hz, wait_ms; };
 static NTSTATUS present(void *p)
 {
     struct present_args *a = p;
+    hud_on = a->hud != 0;
+    hud_cap_hz = (unsigned)(a->cap_hz > 999 ? 999 : a->cap_hz);
+    hud_wait_ms = a->wait_ms;
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();

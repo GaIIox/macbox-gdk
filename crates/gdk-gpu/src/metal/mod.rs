@@ -511,6 +511,9 @@ impl Metal {
         }
         HAS_LAYER.store(true, Ordering::Release);
         let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
+        args.hud = u64::from(crate::controls::hud());
+        args.cap_hz = u64::from(crate::controls::frame_cap().unwrap_or(0));
+        args.wait_ms = crate::controls::compile_wait().millis().unwrap_or(u64::MAX);
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();

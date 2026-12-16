@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 #[path = "gameinput_mac.rs"]
 mod mac;
 /// A `MACBOX_KEYS` key: a letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`,
+/// `PageUp`, `PageDown`, `Home`,
 /// `Up`, `Down`, `Left`, `Right` (the stand-in pad's table maps them to
 /// buttons).
 #[cfg(windows)]
@@ -35,6 +36,9 @@ fn virtual_key(name: &str) -> Option<u8> {
         "Esc" => 0x1B,
         "Tab" => 0x09,
         "Back" => 0x08,
+        "PageUp" => 0x21,
+        "PageDown" => 0x22,
+        "Home" => 0x24,
         "Up" => 0x26,
         "Down" => 0x28,
         "Left" => 0x25,
@@ -86,9 +90,10 @@ const POLL: Duration = Duration::from_millis(8);
 /// The keyboard's stand-in gamepad (virtual key, button); `docs/macos.md`
 /// lists it under Controls.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
-const FALLBACK_BUTTONS: [(u8, u32); 14] = [
+const FALLBACK_BUTTONS: [(u8, u32); 15] = [
     (0x1B, MENU), // Esc
-    (0x09, VIEW), // Tab
+    (0x09, VIEW), // Tab (a live control on the desktop host: V there)
+    (b'V', VIEW),
     (0x0D, A),    // Enter
     (0x08, B),    // Backspace
     (b'X', X),
@@ -1317,6 +1322,8 @@ mod host {
         watch: super::mac::Watch,
         /// macOS port: `MACBOX_PAD_REARM`.
         rearm: super::mac::PadRearm,
+        /// mac: the live controls' keys.
+        hotkeys: super::mac::Hotkeys,
     }
 
     fn key_state(vk: u8) -> KeyState {
@@ -1380,6 +1387,9 @@ mod host {
             }
             self.refocus.filter(focused, &mut held);
             down.extend(held);
+            for c in self.hotkeys.take(&mut down) {
+                super::mac::apply(c);
+            }
             self.watch.keys(&down, now());
             down.into_iter().map(key_state).collect()
         }

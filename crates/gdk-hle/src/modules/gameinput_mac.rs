@@ -1044,6 +1044,79 @@ pub(super) fn one_pad(base: PadState, pads: &[Option<PadState>; PADS]) -> PadSta
     pads.iter().flatten().fold(base, |all, &pad| merged(all, pad))
 }
 
+/// The live in-game controls on the keyboard (`docs/macos.md`, Live in-game
+/// controls).
+/// Their keys are kept from the title.
+#[derive(Default)]
+pub(super) struct Hotkeys {
+    /// The control keys down at the last poll: a control acts once a press.
+    held: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Control {
+    Hud,
+    CapUp,
+    CapDown,
+    CapReset,
+    CompileWait,
+}
+
+/// The control a virtual key works: Tab; Page Up, keypad `+`; Page Down, keypad `-`;
+/// Home; P.
+fn control(vk: u8) -> Option<Control> {
+    Some(match vk {
+        0x09 => Control::Hud,
+        0x21 | 0x6B => Control::CapUp,
+        0x22 | 0x6D => Control::CapDown,
+        0x24 => Control::CapReset,
+        b'P' => Control::CompileWait,
+        _ => return None,
+    })
+}
+
+impl Hotkeys {
+    /// Takes the control keys out of `down`; returns the controls of those
+    /// newly pressed.
+    pub(super) fn take(&mut self, down: &mut Vec<u8>) -> Vec<Control> {
+        let mut held = Vec::new();
+        let mut pressed = Vec::new();
+        down.retain(|&vk| {
+            let Some(c) = control(vk) else { return true };
+            if !self.held.contains(&vk) {
+                pressed.push(c);
+            }
+            held.push(vk);
+            false
+        });
+        self.held = held;
+        pressed
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn apply(c: Control) {
+    use gdk_gpu::{controls, frame};
+    match c {
+        Control::Hud => {
+            let shown = controls::toggle_hud();
+            tracing::info!(shown, "hotkey: performance overlay");
+        }
+        Control::CapUp | Control::CapDown => {
+            let cap = controls::step_frame_cap(c == Control::CapUp, frame::title_hz());
+            tracing::info!(cap, "hotkey: frame rate cap");
+        }
+        Control::CapReset => {
+            controls::reset_frame_cap();
+            tracing::info!(title_hz = frame::title_hz(), "hotkey: frame rate cap off");
+        }
+        Control::CompileWait => {
+            let wait = controls::cycle_compile_wait();
+            tracing::info!(?wait, "hotkey: shader compile wait");
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn latch_for_tests(hold: u64) -> Mac {
     Mac {
@@ -1054,6 +1127,20 @@ pub(super) fn latch_for_tests(hold: u64) -> Mac {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_control_key_acts_once_a_press_and_is_kept_from_the_title() {
+        use super::{Control, Hotkeys};
+        let mut keys = Hotkeys::default();
+        let mut down = vec![0x09, b'W'];
+        assert_eq!(keys.take(&mut down), [Control::Hud]);
+        assert_eq!(down, [b'W']);
+        let mut down = vec![0x09, 0x21];
+        assert_eq!(keys.take(&mut down), [Control::CapUp]);
+        assert!(down.is_empty());
+        assert!(keys.take(&mut Vec::new()).is_empty());
+        assert_eq!(keys.take(&mut vec![0x09]), [Control::Hud]);
+    }
+
     use super::*;
 
     const A: u32 = 4;

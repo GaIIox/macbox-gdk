@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 18;
+pub(crate) const ABI: u64 = 19;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -136,6 +136,11 @@ pub(crate) struct PresentArgs {
     pub(crate) height: u64,
     pub(crate) cpu_ns: u64,
     pub(crate) waited_ns: u64,
+    /// The overlay: whether to draw it, and the live controls it names
+    /// (`cap_hz` 0 and `wait_ms` `u64::MAX` when unchanged).
+    pub(crate) hud: u64,
+    pub(crate) cap_hz: u64,
+    pub(crate) wait_ms: u64,
 }
 
 #[repr(C)]

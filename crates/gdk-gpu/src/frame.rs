@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::controls;
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
 /// What a wait returns when its time is up first.
@@ -28,6 +29,10 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 struct Clock {
     start: Instant,
     interval: Duration,
+    /// mac: the interval the title asked for, kept for a live cap.
+    requested: Duration,
+    /// mac: the live cap `interval` was made with.
+    cap: Option<u32>,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
 }
@@ -48,9 +53,8 @@ pub(crate) fn timing_tests() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn test_interval(requested: Duration, hz: Option<&str>) -> Duration {
-    hz.and_then(|hz| hz.parse::<u32>().ok())
-        .and_then(|hz| Duration::from_secs(1).checked_div(hz))
+fn capped_interval(requested: Duration, hz: Option<u32>) -> Duration {
+    hz.and_then(|hz| Duration::from_secs(1).checked_div(hz))
         .filter(|interval| !interval.is_zero())
         .unwrap_or(requested)
 }
@@ -69,24 +73,52 @@ pub(crate) extern "system" fn set_interval(
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    let interval = test_interval(requested, std::env::var("MACBOX_FRAME_HZ").ok().as_deref());
+    let cap = controls::frame_cap();
+    let interval = capped_interval(requested, cap);
     if interval != requested {
         tracing::info!(?interval, ?requested, "frame interval override");
     } else {
         tracing::info!(?interval, "frame interval");
     }
-    // A new interval starts from now, after the last tick handed out.
-    let first = LAST
-        .iter()
-        .map(|t| t.load(Ordering::Relaxed))
-        .max()
-        .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
         interval,
-        first,
+        requested,
+        cap,
+        first: last_tick(),
     });
     S_OK
+}
+
+/// The latest tick any wait took: a new interval starts from now, after it.
+fn last_tick() -> u64 {
+    LAST.iter()
+        .map(|t| t.load(Ordering::Relaxed))
+        .max()
+        .unwrap_or(0)
+}
+
+/// mac: the title's own frame rate (60 before it sets one), which the cap
+/// keys step from.
+pub fn title_hz() -> u32 {
+    let requested = clock().as_ref().map_or(SIXTIETH, |c| c.requested);
+    (1.0 / requested.as_secs_f64().max(1e-6)).round() as u32
+}
+
+/// mac: a cap changed while running restarts the clock at the new interval.
+fn follow_cap(c: &mut Clock, cap: Option<u32>) {
+    if c.cap == cap {
+        return;
+    }
+    let interval = capped_interval(c.requested, cap);
+    tracing::info!(?interval, requested = ?c.requested, ?cap, "frame interval override");
+    *c = Clock {
+        start: Instant::now(),
+        interval,
+        requested: c.requested,
+        cap,
+        first: last_tick(),
+    };
 }
 
 /// Device method: events are scheduled at every tick.
@@ -134,8 +166,13 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: SIXTIETH,
+        requested: SIXTIETH,
+        cap: None,
         first: 0,
     });
+    // Not in tests: they time the ticks of the interval they set.
+    #[cfg(not(test))]
+    follow_cap(c, controls::frame_cap());
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick = (c.first + (elapsed / interval) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
@@ -244,15 +281,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_test_frame_rate_changes_the_interval_only_when_valid() {
+    fn a_frame_cap_replaces_the_requested_interval() {
         let requested = Duration::from_micros(33_333);
-        assert_eq!(
-            test_interval(requested, Some("60")),
-            Duration::from_nanos(16_666_666)
-        );
-        for value in [None, Some("0"), Some("invalid"), Some("1000000001")] {
-            assert_eq!(test_interval(requested, value), requested);
+        assert_eq!(capped_interval(requested, Some(60)), Duration::from_nanos(16_666_666));
+        for cap in [None, Some(0)] {
+            assert_eq!(capped_interval(requested, cap), requested);
         }
+    }
+
+    #[test]
+    fn a_changed_cap_restarts_the_clock_at_the_new_interval() {
+        let requested = Duration::from_micros(33_333);
+        let mut c = Clock { start: Instant::now(), interval: requested, requested, cap: None, first: 0 };
+        follow_cap(&mut c, Some(60));
+        assert_eq!((c.interval, c.cap), (Duration::from_nanos(16_666_666), Some(60)));
+        follow_cap(&mut c, None);
+        assert_eq!((c.interval, c.cap), (requested, None));
     }
 
     #[test]

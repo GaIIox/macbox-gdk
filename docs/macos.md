@@ -75,6 +75,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SHADER_CLEAN=0\|1` | Toggle IR cleanup passes in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
+| `MACBOX_METAL_COMPILER_JOBS=1..16` | Concurrent Metal compiler requests (default `4`) |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
@@ -82,6 +83,20 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 ## Controllers
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
+
+## Live in-game controls
+
+Read from the keyboard while the game window is in front; these keys are not passed to the title. A Mac laptop keyboard types Page Up, Page Down and Home as fn with Up, Down and Left.
+
+| Key | Effect |
+|---|---|
+| Tab | Show or hide the FPS/CPU/RAM overlay (the title's View button is on `V`) |
+| Page Up or keypad `+` | Raise the frame-rate cap: 15, 20, 24, 30, 40, 60, 90, 120 |
+| Page Down or keypad `-` | Lower the frame-rate cap |
+| Home | Back to the title's own frame rate |
+| `P` | Wait for compiling shaders: default, none (`W 0`: no compile stutter, objects appear late), 250 ms (`W 250`: fewer missing objects, longer stutters) |
+
+The overlay shows `CAP <n>` and `W <ms>` while they differ from the default. The starting values come from `MACBOX_METAL_FPS_OVERLAY`, `MACBOX_FRAME_HZ` and the `MACBOX_*_BUDGET_MS` variables. A cap above the title's own rate may make a title that counts frames run too fast.
 
 ## Running Tests Under Wine
 

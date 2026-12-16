@@ -393,7 +393,10 @@ fn wait(p: &Pending, frame: u64) {
         Err(prev) => prev == frame,
     };
     let graphics = p.graphics.is_some();
-    let override_ms = if graphics { graphics_budget_override() } else { compute_budget_override() };
+    // mac: the live control comes before the environment's budgets.
+    let override_ms = crate::controls::compile_wait()
+        .millis()
+        .or_else(|| if graphics { graphics_budget_override() } else { compute_budget_override() });
     let budget = live_budget(graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms);
     let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {

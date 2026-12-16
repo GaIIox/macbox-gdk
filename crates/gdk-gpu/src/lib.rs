@@ -45,6 +45,8 @@ mod composite;
 #[cfg(windows)]
 mod compute;
 pub mod console;
+// mac: live in-game controls; plain std, so its tests run everywhere.
+pub mod controls;
 // mac: `MACBOX_COPY_BACK_RACE_COUNT=1`, a count only; plain std, so its
 // tests run everywhere.
 #[cfg(any(windows, test))]
