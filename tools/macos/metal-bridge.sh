@@ -88,6 +88,9 @@ static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
 static int residency_added;
 static u64 residency_removed;
 static NSString *const WRAP_LABEL = @"wrap";
+static NSMutableArray<id<MTLHeap>> *tex_heaps;
+static NSMutableArray<id<MTLHeap>> *rt_heaps;
+static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static _Atomic u64 res_wrap_cnt, res_wrap_bytes;
 static _Atomic u64 res_th_cnt, res_th_bytes;
 static _Atomic u64 res_rh_cnt, res_rh_bytes;
@@ -571,6 +574,13 @@ static void stats_maybe_report_locked(void)
     u64 res_allocs = residency ? residency.allocationCount : 0;
     u64 res_bytes = residency ? residency.allocatedSize : 0;
     os_unfair_lock_unlock(&residency_lock);
+    u64 th_used = 0, rh_used = 0;
+    os_unfair_lock_lock(&tex_heap_lock);
+    for (id<MTLHeap> h in tex_heaps) th_used += h.usedSize;
+    for (id<MTLHeap> h in rt_heaps) rh_used += h.usedSize;
+    os_unfair_lock_unlock(&tex_heap_lock);
+    fprintf(stderr, "macbox_metal: heaps used: textures %.2fGiB render targets %.2fGiB\n",
+            th_used / 1073741824.0, rh_used / 1073741824.0);
     u64 gap_ns = atomic_exchange(&gstats_gpu_gap_ns, 0);
     u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
     u64 gap_n2 = atomic_exchange(&gstats_gpu_gap_n2, 0);
@@ -5696,9 +5706,6 @@ static NTSTATUS wait_serial(void *p)
 // Private texture heap pools: separate long-lived render/depth targets (64 MiB
 // heaps) from streamed CPU-fed textures (32 MiB heaps) so transient loading
 // textures never pin render-target heaps and empty heaps reclaim cleanly.
-static NSMutableArray<id<MTLHeap>> *tex_heaps;
-static NSMutableArray<id<MTLHeap>> *rt_heaps;
-static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;

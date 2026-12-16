@@ -260,6 +260,9 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         let unused_floor = if lb + ub > hard_high { 0 } else { (unused_low / 2).min(256 << 20) };
         if ub <= unused_floor || (ub <= unused_high && lb + ub <= total_high) {
+            if frame.is_multiple_of(300) {
+                tracing::info!(live_mib = lb >> 20, unused_mib = ub >> 20, cold = 0, "metal texture cache");
+            }
             return;
         }
         let min_age: u64 = if lb + ub > total_high { 60 } else { 300 };
@@ -279,6 +282,9 @@ pub(crate) fn evict_unused(frame: u64) {
         }
         (lb, ub, cands)
     };
+    if frame.is_multiple_of(300) {
+        tracing::info!(live_mib = live_b >> 20, unused_mib = unused_b >> 20, cold = cands.len(), "metal texture cache");
+    }
     let over_hard = live_b + unused_b > hard_high;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(256 << 20) };
     let min_age: u64 = if live_b + unused_b > total_high { 60 } else { 300 };
