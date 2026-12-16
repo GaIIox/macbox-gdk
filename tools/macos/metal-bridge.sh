@@ -70,7 +70,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 19
+#define ABI 20
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -941,9 +941,12 @@ struct fps_hud_uniform {
     float rect[4];
     float inv_target[4];
     float color[4];
-    uint32_t count0, fps_chars, count1, pad1;
-    uint8_t chars[64];
+    uint32_t count0, fps_chars, count1, count2;
+    uint8_t chars[96];
 };
+/* How present_fragment draws the plane: Catmull-Rom instead of bilinear, a
+   contrast-adaptive sharpen, and a gamma that lifts the shadows. */
+struct present_look { float sharpness, gamma; uint32_t bicubic, pad; };
 static NSString *const PRESENT_SOURCE = @
     "#include <metal_stdlib>\n"
     "using namespace metal;\n"
@@ -952,9 +955,41 @@ static NSString *const PRESENT_SOURCE = @
     "    float2 uv = float2((id << 1) & 2, id & 2);\n"
     "    V v; v.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1); v.uv = uv; return v;\n"
     "}\n"
-    "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
+    "struct Look { float sharpness; float gamma; uint bicubic; uint pad; };\n"
+    "static float3 catmull_rom(texture2d<float> t, sampler s, float2 uv) {\n"
+    "    float2 size = float2(t.get_width(), t.get_height());\n"
+    "    float2 pos = uv * size;\n"
+    "    float2 base = floor(pos - 0.5) + 0.5;\n"
+    "    float2 f = pos - base;\n"
+    "    float2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "    float2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "    float2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "    float2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "    float2 w12 = w1 + w2;\n"
+    "    float2 a = (base - 1.0) / size, b = (base + w2 / w12) / size, c = (base + 2.0) / size;\n"
+    "    float3 top = t.sample(s, float2(a.x, a.y)).rgb * w0.x + t.sample(s, float2(b.x, a.y)).rgb * w12.x\n"
+    "               + t.sample(s, float2(c.x, a.y)).rgb * w3.x;\n"
+    "    float3 mid = t.sample(s, float2(a.x, b.y)).rgb * w0.x + t.sample(s, float2(b.x, b.y)).rgb * w12.x\n"
+    "               + t.sample(s, float2(c.x, b.y)).rgb * w3.x;\n"
+    "    float3 low = t.sample(s, float2(a.x, c.y)).rgb * w0.x + t.sample(s, float2(b.x, c.y)).rgb * w12.x\n"
+    "               + t.sample(s, float2(c.x, c.y)).rgb * w3.x;\n"
+    "    return saturate(top * w0.y + mid * w12.y + low * w3.y);\n"
+    "}\n"
+    "fragment float4 present_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]],\n"
+    "                                 constant Look &look [[buffer(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-    "    return float4(plane.sample(s, v.uv).rgb, 1);\n"
+    "    float3 c = look.bicubic ? catmull_rom(plane, s, v.uv) : plane.sample(s, v.uv).rgb;\n"
+    "    if (look.sharpness > 0.0) {\n"
+    "        float2 px = 1.0 / float2(plane.get_width(), plane.get_height());\n"
+    "        float3 n = plane.sample(s, v.uv - float2(0.0, px.y)).rgb, so = plane.sample(s, v.uv + float2(0.0, px.y)).rgb;\n"
+    "        float3 w = plane.sample(s, v.uv - float2(px.x, 0.0)).rgb, e = plane.sample(s, v.uv + float2(px.x, 0.0)).rgb;\n"
+    "        float3 mn = min(c, min(min(n, so), min(w, e))), mx = max(c, max(max(n, so), max(w, e)));\n"
+    "        float3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, 1e-5), 0.0, 1.0));\n"
+    "        float3 wt = amp * (-0.2 * look.sharpness);\n"
+    "        c = clamp((c + (n + so + w + e) * wt) / (1.0 + 4.0 * wt), mn, mx);\n"
+    "    }\n"
+    "    if (look.gamma != 1.0) c = pow(max(c, 0.0), float3(look.gamma));\n"
+    "    return float4(c, 1);\n"
     "}\n"
     "fragment float4 overlay_fragment(V v [[stage_in]], texture2d<float> plane [[texture(0)]]) {\n"
     "    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);\n"
@@ -964,10 +999,10 @@ static NSString *const PRESENT_SOURCE = @
     "    float4 rect;\n"
     "    float4 inv_target;\n"
     "    float4 color;\n"
-    "    uint count0, fps_chars, count1, pad1;\n"
-    "    uchar chars[64];\n"
+    "    uint count0, fps_chars, count1, count2;\n"
+    "    uchar chars[96];\n"
     "};\n"
-    "constant uchar kHudGlyphs[27][7] = {\n"
+    "constant uchar kHudGlyphs[33][7] = {\n"
     "    {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E},\n" // 0
     "    {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E},\n" // 1
     "    {0x0E,0x11,0x01,0x06,0x08,0x10,0x1F},\n" // 2
@@ -995,6 +1030,12 @@ static NSString *const PRESENT_SOURCE = @
     "    {0x11,0x1B,0x15,0x15,0x11,0x11,0x11},\n" // 24: M
     "    {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F},\n" // 25: G
     "    {0x11,0x11,0x11,0x15,0x15,0x1B,0x11},\n" // 26: W
+    "    {0x11,0x11,0x19,0x15,0x13,0x11,0x11},\n" // 27: N
+    "    {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F},\n" // 28: E
+    "    {0x1F,0x04,0x04,0x04,0x04,0x04,0x04},\n" // 29: T
+    "    {0x10,0x10,0x10,0x10,0x10,0x10,0x1F},\n" // 30: L
+    "    {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E},\n" // 31: O
+    "    {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E},\n" // 32: I
     "};\n"
     "static inline bool hud_hit(int2 gp, constant FpsHud &h, thread uint &row_out, thread uint &ci_out) {\n"
     "    if (gp.x < 0 || gp.y < 0) return false;\n"
@@ -1003,6 +1044,8 @@ static NSString *const PRESENT_SOURCE = @
     "        row = 0u; ry = uint(gp.y); cnt = h.count0;\n"
     "    } else if (gp.y >= 10 && gp.y < 17) {\n"
     "        row = 1u; ry = uint(gp.y - 10); cnt = h.count1;\n"
+    "    } else if (gp.y >= 20 && gp.y < 27) {\n"
+    "        row = 2u; ry = uint(gp.y - 20); cnt = h.count2;\n"
     "    } else {\n"
     "        return false;\n"
     "    }\n"
@@ -1010,7 +1053,7 @@ static NSString *const PRESENT_SOURCE = @
     "    uint gx = uint(gp.x) % 6u;\n"
     "    if (ci >= cnt || gx >= 5u) return false;\n"
     "    uchar g = h.chars[row * 32u + ci];\n"
-    "    if (g >= 27u) return false;\n"
+    "    if (g >= 33u) return false;\n"
     "    row_out = row;\n"
     "    ci_out = ci;\n"
     "    return ((kHudGlyphs[g][ry] >> (4u - gx)) & 1u) != 0u;\n"
@@ -1051,6 +1094,23 @@ static NSString *const PRESENT_SOURCE = @
 static int hud_on = 1;
 static unsigned hud_cap_hz;
 static u64 hud_wait_ms = ~0ull;
+static u64 look_sharpness = ~0ull, look_lift, look_original;
+
+static struct present_look present_look(void)
+{
+    static int bicubic = -1;
+    if (bicubic < 0) {
+        const char *e = getenv("MACBOX_PRESENT_FILTER");
+        bicubic = (e && strcmp(e, "bilinear") == 0) ? 0 : 1;
+    }
+    struct present_look look = { 0.0f, 1.0f, 0, 0 };
+    if (look_original) return look;
+    look.bicubic = (uint32_t)bicubic;
+    if (look_sharpness <= 100) look.sharpness = (float)look_sharpness / 100.0f;
+    if (look_lift == 1) look.gamma = 0.85f;
+    else if (look_lift >= 2) look.gamma = 0.72f;
+    return look;
+}
 
 static int fps_overlay_enabled(void)
 {
@@ -1088,6 +1148,12 @@ static uint8_t hud_char_code(char ch)
     case 'M': return 24;
     case 'G': return 25;
     case 'W': return 26;
+    case 'N': return 27;
+    case 'E': return 28;
+    case 'T': return 29;
+    case 'L': return 30;
+    case 'O': return 31;
+    case 'I': return 32;
     default:  return 11;
     }
 }
@@ -1165,7 +1231,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         }
     }
 
-    char row0[32], row1[32];
+    char row0[32], row1[32], row2[32] = "";
     int fps_len = 8;
     if (disp_fps >= 0.0) {
         double f = disp_fps > 999.9 ? 999.9 : disp_fps;
@@ -1196,11 +1262,25 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         snprintf(row1 + n, sizeof(row1) - n, " | W %u", (unsigned)(hud_wait_ms > 999 ? 999 : hud_wait_ms));
     }
 
+    /* The picture settings, when they differ from the title's. */
+    if (look_original) {
+        snprintf(row2, sizeof(row2), "IMAGE ORIGINE");
+    } else if (look_sharpness <= 100 && look_lift) {
+        snprintf(row2, sizeof(row2), "NET %u | LUM %u", (unsigned)look_sharpness, (unsigned)look_lift);
+    } else if (look_sharpness <= 100) {
+        snprintf(row2, sizeof(row2), "NET %u", (unsigned)look_sharpness);
+    } else if (look_lift) {
+        snprintf(row2, sizeof(row2), "LUM %u", (unsigned)look_lift);
+    }
+
     memset(hud, 0, sizeof(*hud));
     uint32_t len0 = (uint32_t)strlen(row0);
     uint32_t len1 = (uint32_t)strlen(row1);
     if (len0 > 32) len0 = 32;
     if (len1 > 32) len1 = 32;
+    uint32_t len2 = (uint32_t)strlen(row2);
+    for (uint32_t i = 0; i < len2; i++) hud->chars[64u + i] = hud_char_code(row2[i]);
+    hud->count2 = len2;
     for (uint32_t i = 0; i < len0; i++) hud->chars[i] = hud_char_code(row0[i]);
     for (uint32_t i = 0; i < len1; i++) hud->chars[32u + i] = hud_char_code(row1[i]);
     hud->count0 = len0;
@@ -1210,7 +1290,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     uint32_t max_len = len0 > len1 ? len0 : len1;
     float sc = (target_h >= 1200.0f) ? 4.0f : ((target_h >= 800.0f) ? 3.0f : 2.0f);
     float box_w = ((float)(max_len * 6u - 1u) + 10.0f) * sc;
-    float box_h = (17.0f + 6.0f) * sc;
+    float box_h = ((len2 ? 27.0f : 17.0f) + 6.0f) * sc;
     float margin = 6.0f * sc;
     hud->rect[0] = margin;
     hud->rect[1] = margin;
@@ -1507,13 +1587,16 @@ static void present_fit_rect(
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, hud, cap_hz, wait_ms; };
+struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, hud, cap_hz, wait_ms, sharpness, lift, original; };
 static NTSTATUS present(void *p)
 {
     struct present_args *a = p;
     hud_on = a->hud != 0;
     hud_cap_hz = (unsigned)(a->cap_hz > 999 ? 999 : a->cap_hz);
     hud_wait_ms = a->wait_ms;
+    look_sharpness = a->sharpness;
+    look_lift = a->lift;
+    look_original = a->original;
     @autoreleasepool {
         if (!layer) return 0;
         u64 start = now_ns();
@@ -1718,6 +1801,8 @@ static NTSTATUS present(void *p)
                                 }
                                 [ienc setRenderPipelineState:pipeline];
                                 [ienc setFragmentTexture:out_c atIndex:0];
+                                struct present_look ilook = present_look();
+                                [ienc setFragmentBytes:&ilook length:sizeof(ilook) atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 if (a->overlay && overlay_pipeline) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
@@ -1824,6 +1909,8 @@ static NTSTATUS present(void *p)
         if (pipeline) {
             [encoder setRenderPipelineState:pipeline];
             [encoder setFragmentTexture:present_src atIndex:0];
+            struct present_look look = present_look();
+            [encoder setFragmentBytes:&look length:sizeof(look) atIndex:0];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             if (a->overlay && overlay_pipeline) {
                 [encoder setRenderPipelineState:overlay_pipeline];
@@ -4691,11 +4778,8 @@ static NTSTATUS submit(void *p)
                 static int env_init = 0;
                 static float env_j_sign_x = 1.0f, env_j_sign_y = 1.0f;
                 static float env_mv_sign_x = 1.0f, env_mv_sign_y = 1.0f;
-                static float env_sharp = -1.0f;
                 if (!env_init) {
                     env_init = 1;
-                    const char *s = getenv("MACBOX_METALFX_SHARPNESS");
-                    if (s && s[0]) env_sharp = strtof(s, NULL);
                     const char *js = getenv("MACBOX_METALFX_JITTER_SIGN");
                     if (js && js[0]) {
                         if (strcmp(js, "-1") == 0 || strcmp(js, "--") == 0) { env_j_sign_x = -1.0f; env_j_sign_y = -1.0f; }
@@ -4709,7 +4793,7 @@ static NTSTATUS submit(void *p)
                         else if (strcmp(ms, "-+") == 0) { env_mv_sign_x = -1.0f; env_mv_sign_y = 1.0f; }
                     }
                 }
-                float use_sharp = (env_sharp >= 0.0f) ? env_sharp : (enable_sharpen ? sharpness : 0.0f);
+                float use_sharp = enable_sharpen ? sharpness : 0.0f;
                 if (!isfinite(use_sharp) || use_sharp < 0.0f) use_sharp = 0.0f;
                 if (use_sharp > 1.0f) use_sharp = 1.0f;
                 int dst_rgb9e5 = (dst_tex.pixelFormat == MTLPixelFormatR32Uint);
@@ -5614,8 +5698,8 @@ static NTSTATUS wait_serial(void *p)
 // textures never pin render-target heaps and empty heaps reclaim cleanly.
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
-static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock tex_heap_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<id<MTLHeap>> *buf_heaps;
 static os_unfair_lock buf_heap_lock = OS_UNFAIR_LOCK_INIT;
 static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;

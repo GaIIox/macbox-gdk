@@ -50,7 +50,7 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_NMT_PAGES=<rules>` | Fewer guarded pages via staged copy tracking: `count`, `copies`, `views`, `heaps` (picture risk), or `1` = `count,copies,views`. `tools/macos/run.sh` defaults to `1` with fault tracking on (macOS 27+) and the Metal backend; `0`/`off` guards everything as before |
 | `MACBOX_FIDELITYFX_SPATIAL=0` | Disable the native MetalFX stand-in and run the title's own FidelityFX binaries (`DeserializeComputePipelineStateX` currently returns `E_NOTIMPL`; use `MACBOX_FIDELITYFX_METALFX` to choose the upscaler mode) |
 | `MACBOX_FIDELITYFX_METALFX=temporal\|spatial\|bilinear` | Select the MetalFX upscaler backend (`temporal` default: `MTLFXTemporalScaler` with Halton jitter; `spatial`: `MTLFXSpatialScaler`; `bilinear`: compute fallback). Temporal needs Wine's loader to have a valid code signature, which `setup.sh` gives it. Without one the bridge uses the spatial scaler and says why, but the title still jitters its frames for temporal, so the image shimmers until `./setup.sh` is run or `spatial` is set |
-| `MACBOX_METALFX_SHARPNESS=<0..1>` | Optional perceptual RCAS post-upscale sharpening strength (default `0`, or title-requested sharpness when non-zero) |
+| `MACBOX_SHARPNESS=<0..1>` | Optional perceptual RCAS post-upscale sharpening strength (default `0`, or title-requested sharpness when non-zero) |
 | `MACBOX_METAL_STRETCH=1` | Stretch presented frame to fill the drawable instead of aspect-preserving letterboxing |
 | `MACBOX_METAL_RETINA=0` | Keep the Metal layer at scale 1 instead of the window's screen scale (by default the drawable matches the window's pixels on Retina displays, so the picture is not upscaled again by the system) |
 | `MACBOX_COMPUTE_BUDGET_MS=<ms>` | Live-gameplay per-frame wait budget for newly compiled compute pipelines (adaptive default: `100` ms on first use when `<= 8` pipelines are queued, dropping to `20` ms during bursts or on repeat frames; setting this fixes an exact budget) |
@@ -95,8 +95,13 @@ Read from the keyboard while the game window is in front; these keys are not pas
 | Page Down or keypad `-` | Lower the frame-rate cap |
 | Home | Back to the title's own frame rate |
 | `P` | Wait for compiling shaders: default, none (`W 0`: no compile stutter, objects appear late), 250 ms (`W 250`: fewer missing objects, longer stutters) |
+| `N` | Sharpness of the picture: 0.2, 0.4, 0.6, 0.8, then the title's own |
+| `B` | Shadow lift (brighter dark scenes): off, soft, strong |
+| `O` | Switch between the untouched picture and the set one, to compare |
 
 The overlay shows `CAP <n>` and `W <ms>` while they differ from the default. The starting values come from `MACBOX_METAL_FPS_OVERLAY`, `MACBOX_FRAME_HZ` and the `MACBOX_*_BUDGET_MS` variables. A cap above the title's own rate may make a title that counts frames run too fast.
+
+The picture settings are applied when the frame is shown, so they cost almost nothing. `tools/macos/run.sh` starts with `MACBOX_SHARPNESS=0.4` (0 to 1) and `MACBOX_SHADOW_LIFT=1` (0, 1 or 2). Unset both outside that script, or press `O`, for the title's own picture. The stretch to the window uses a bicubic filter; `MACBOX_PRESENT_FILTER=bilinear` restores the plain one. The overlay's third line shows `NET <percent>` and `LUM <level>`, or `IMAGE ORIGINE`.
 
 ## Running Tests Under Wine
 

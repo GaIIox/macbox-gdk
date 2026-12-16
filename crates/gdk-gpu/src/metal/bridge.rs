@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 19;
+pub(crate) const ABI: u64 = 20;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -141,6 +141,11 @@ pub(crate) struct PresentArgs {
     pub(crate) hud: u64,
     pub(crate) cap_hz: u64,
     pub(crate) wait_ms: u64,
+    /// The picture: sharpness in percent (`u64::MAX` for the title's own),
+    /// shadow lift level, and whether it is shown untouched.
+    pub(crate) sharpness: u64,
+    pub(crate) lift: u64,
+    pub(crate) original: u64,
 }
 
 #[repr(C)]

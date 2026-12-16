@@ -5,13 +5,24 @@
 //! Each starts from the environment switch of the same meaning:
 //! `MACBOX_METAL_FPS_OVERLAY`, `MACBOX_FRAME_HZ`, and for the compile wait
 //! `MACBOX_GRAPHICS_BUDGET_MS`/`MACBOX_COMPUTE_BUDGET_MS`, which stay in
-//! force while the wait is on its default.
+//! force while the wait is on its default. The picture settings start from
+//! `MACBOX_SHARPNESS` and `MACBOX_SHADOW_LIFT`.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 /// The frame rates the cap keys step through.
 pub const CAPS: [u32; 8] = [15, 20, 24, 30, 40, 60, 90, 120];
+
+/// The sharpness the netteté key steps through, in percent; after the last
+/// one comes the title's own.
+pub const SHARPNESS: [u32; 4] = [20, 40, 60, 80];
+
+/// The sharpness value standing for "the title's own".
+const TITLE: u32 = u32::MAX;
+
+/// Shadow lift levels: off, soft, strong.
+pub const LIFTS: u32 = 3;
 
 /// How long a frame waits for a pipeline still compiling during play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +59,30 @@ struct Controls {
     /// Frames a second; 0 keeps the title's own interval.
     cap: AtomicU32,
     wait: AtomicU32,
+    /// Percent, or `TITLE`.
+    sharpness: AtomicU32,
+    lift: AtomicU32,
+    /// The untouched picture, to compare: the settings above are set aside.
+    original: AtomicBool,
+}
+
+/// `MACBOX_SHARPNESS`: 0 to 1; anything else keeps the title's own.
+fn parse_sharpness(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .map_or(TITLE, |s| (s.min(1.0) * 100.0).round() as u32)
+}
+
+fn parse_lift(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.parse::<u32>().ok()).filter(|&l| l < LIFTS).unwrap_or(0)
+}
+
+fn next_sharpness(current: u32) -> u32 {
+    if current == TITLE {
+        return SHARPNESS[0];
+    }
+    SHARPNESS.iter().copied().find(|&s| s > current).unwrap_or(TITLE)
 }
 
 fn parse_cap(value: Option<&str>) -> u32 {
@@ -63,6 +98,9 @@ fn controls() -> &'static Controls {
         hud: AtomicBool::new(std::env::var("MACBOX_METAL_FPS_OVERLAY").as_deref() != Ok("0")),
         cap: AtomicU32::new(parse_cap(std::env::var("MACBOX_FRAME_HZ").ok().as_deref())),
         wait: AtomicU32::new(CompileWait::Default as u32),
+        sharpness: AtomicU32::new(parse_sharpness(std::env::var("MACBOX_SHARPNESS").ok().as_deref())),
+        lift: AtomicU32::new(parse_lift(std::env::var("MACBOX_SHADOW_LIFT").ok().as_deref())),
+        original: AtomicBool::new(false),
     })
 }
 
@@ -119,6 +157,44 @@ pub fn cycle_compile_wait() -> CompileWait {
     next
 }
 
+/// Whether the picture is shown untouched.
+pub fn original() -> bool {
+    controls().original.load(Relaxed)
+}
+
+/// Switches between the untouched picture and the set one; returns whether it
+/// is now untouched.
+pub fn toggle_original() -> bool {
+    !controls().original.fetch_xor(true, Relaxed)
+}
+
+/// The sharpness set over the title's own, in percent, if any.
+pub fn sharpness_percent() -> Option<u32> {
+    let s = controls().sharpness.load(Relaxed);
+    (!original() && s != TITLE).then_some(s)
+}
+
+/// The next sharpness, leaving the untouched picture; `None` is the title's.
+pub fn cycle_sharpness() -> Option<u32> {
+    controls().original.store(false, Relaxed);
+    let next = next_sharpness(controls().sharpness.load(Relaxed));
+    controls().sharpness.store(next, Relaxed);
+    sharpness_percent()
+}
+
+/// The shadow lift level in force; 0 is off.
+pub fn shadow_lift() -> u32 {
+    if original() { 0 } else { controls().lift.load(Relaxed) }
+}
+
+/// The next shadow lift level, leaving the untouched picture.
+pub fn cycle_shadow_lift() -> u32 {
+    controls().original.store(false, Relaxed);
+    let next = (controls().lift.load(Relaxed) + 1) % LIFTS;
+    controls().lift.store(next, Relaxed);
+    next
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +214,21 @@ mod tests {
         for value in [Option::None, Some("0"), Some("x"), Some("100000")] {
             assert_eq!(parse_cap(value), 0);
         }
+    }
+
+    #[test]
+    fn sharpness_cycles_through_the_title_value() {
+        assert_eq!(next_sharpness(TITLE), 20);
+        assert_eq!(next_sharpness(20), 40);
+        assert_eq!(next_sharpness(50), 60);
+        assert_eq!(next_sharpness(80), TITLE);
+        assert_eq!(parse_sharpness(Some("0.4")), 40);
+        assert_eq!(parse_sharpness(Some("3")), 100);
+        for value in [Option::None, Some("-1"), Some("x"), Some("NaN")] {
+            assert_eq!(parse_sharpness(value), TITLE);
+        }
+        assert_eq!(parse_lift(Some("2")), 2);
+        assert_eq!(parse_lift(Some("9")), 0);
     }
 
     #[test]

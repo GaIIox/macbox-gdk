@@ -514,6 +514,9 @@ impl Metal {
         args.hud = u64::from(crate::controls::hud());
         args.cap_hz = u64::from(crate::controls::frame_cap().unwrap_or(0));
         args.wait_ms = crate::controls::compile_wait().millis().unwrap_or(u64::MAX);
+        args.sharpness = crate::controls::sharpness_percent().map_or(u64::MAX, u64::from);
+        args.lift = u64::from(crate::controls::shadow_lift());
+        args.original = u64::from(crate::controls::original());
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Present, &mut args) };
         let now = Instant::now();

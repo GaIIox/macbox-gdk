@@ -1060,10 +1060,13 @@ pub(super) enum Control {
     CapDown,
     CapReset,
     CompileWait,
+    Sharpness,
+    ShadowLift,
+    Original,
 }
 
 /// The control a virtual key works: Tab; Page Up, keypad `+`; Page Down, keypad `-`;
-/// Home; P.
+/// Home; P; N; B; O.
 fn control(vk: u8) -> Option<Control> {
     Some(match vk {
         0x09 => Control::Hud,
@@ -1071,6 +1074,9 @@ fn control(vk: u8) -> Option<Control> {
         0x22 | 0x6D => Control::CapDown,
         0x24 => Control::CapReset,
         b'P' => Control::CompileWait,
+        b'N' => Control::Sharpness,
+        b'B' => Control::ShadowLift,
+        b'O' => Control::Original,
         _ => return None,
     })
 }
@@ -1113,6 +1119,18 @@ pub(super) fn apply(c: Control) {
         Control::CompileWait => {
             let wait = controls::cycle_compile_wait();
             tracing::info!(?wait, "hotkey: shader compile wait");
+        }
+        Control::Sharpness => {
+            let percent = controls::cycle_sharpness();
+            tracing::info!(?percent, "hotkey: sharpness");
+        }
+        Control::ShadowLift => {
+            let level = controls::cycle_shadow_lift();
+            tracing::info!(level, "hotkey: shadow lift");
+        }
+        Control::Original => {
+            let original = controls::toggle_original();
+            tracing::info!(original, "hotkey: untouched picture");
         }
     }
 }
