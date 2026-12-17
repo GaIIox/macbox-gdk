@@ -10,17 +10,18 @@ enum UpscaleMode {
     Bilinear = 2,
 }
 
-fn mode_for(value: Option<&str>) -> UpscaleMode {
-    match value.map(str::trim) {
-        Some("spatial") => UpscaleMode::Spatial,
-        Some("bilinear") => UpscaleMode::Bilinear,
+/// The upscaler mode from its discriminant (the one `controls` stores and the
+/// bridge reads from the flags): 0 temporal, 1 spatial, 2 bilinear.
+fn mode_from(value: u32) -> UpscaleMode {
+    match value {
+        1 => UpscaleMode::Spatial,
+        2 => UpscaleMode::Bilinear,
         _ => UpscaleMode::Temporal,
     }
 }
 
 fn mode() -> UpscaleMode {
-    static MODE: OnceLock<UpscaleMode> = OnceLock::new();
-    *MODE.get_or_init(|| mode_for(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref()))
+    mode_from(gdk_gpu::controls::upscaler_mode())
 }
 
 fn selected_for(gpu: Option<&str>, spatial: Option<&str>) -> bool {
@@ -238,7 +239,7 @@ pub(super) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_for, selected_for};
+    use super::{UpscaleMode, jitter_offset, jitter_phases, mode_from, selected_for};
 
     #[test]
     fn metal_spatial_upscaler_defaults_on_for_metal() {
@@ -251,10 +252,10 @@ mod tests {
 
     #[test]
     fn metalfx_mode_and_halton_jitter_sequence() {
-        assert_eq!(mode_for(None), UpscaleMode::Temporal);
-        assert_eq!(mode_for(Some("temporal")), UpscaleMode::Temporal);
-        assert_eq!(mode_for(Some("spatial")), UpscaleMode::Spatial);
-        assert_eq!(mode_for(Some("bilinear")), UpscaleMode::Bilinear);
+        assert_eq!(mode_from(0), UpscaleMode::Temporal);
+        assert_eq!(mode_from(1), UpscaleMode::Spatial);
+        assert_eq!(mode_from(2), UpscaleMode::Bilinear);
+        assert_eq!(mode_from(9), UpscaleMode::Temporal);
         assert_eq!(jitter_phases(1280, 1920, UpscaleMode::Temporal), 18);
         assert_eq!(jitter_phases(1280, 1920, UpscaleMode::Spatial), 1);
         assert_eq!(jitter_offset(0, 18, UpscaleMode::Spatial), (0.0, 0.0));

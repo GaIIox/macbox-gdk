@@ -364,10 +364,12 @@ pub(crate) struct PresentArgs {
     pub(crate) cap_hz: u64,
     pub(crate) wait_ms: u64,
     /// The picture: sharpness in percent (`u64::MAX` for the title's own),
-    /// shadow lift level, and whether it is shown untouched.
+    /// shadow lift level, whether it is shown untouched, and the MetalFX
+    /// upscaler mode (0 temporal, 1 spatial, 2 bilinear).
     pub(crate) sharpness: u64,
     pub(crate) lift: u64,
     pub(crate) original: u64,
+    pub(crate) upscaler: u64,
     /// The library's clock (ns) when it filled the call timers (0: off).
     pub(crate) now_ns: u64,
     /// mac: per call kind ([`CALL_NAMES`]) since the last present: count,

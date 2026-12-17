@@ -1934,7 +1934,7 @@ static NSString *const PRESENT_SOURCE = @
 static int hud_on = 1;
 static unsigned hud_cap_hz;
 static u64 hud_wait_ms = ~0ull;
-static u64 look_sharpness = ~0ull, look_lift, look_original;
+static u64 look_sharpness = ~0ull, look_lift, look_original, look_upscaler;
 
 static struct present_look present_look(void)
 {
@@ -2105,12 +2105,17 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     /* The picture settings, when they differ from the title's. */
     if (look_original) {
         snprintf(row2, sizeof(row2), "IMAGE ORIGINE");
-    } else if (look_sharpness <= 100 && look_lift) {
-        snprintf(row2, sizeof(row2), "NET %u | LUM %u", (unsigned)look_sharpness, (unsigned)look_lift);
-    } else if (look_sharpness <= 100) {
-        snprintf(row2, sizeof(row2), "NET %u", (unsigned)look_sharpness);
-    } else if (look_lift) {
-        snprintf(row2, sizeof(row2), "LUM %u", (unsigned)look_lift);
+    } else {
+        if (look_upscaler == 1) snprintf(row2, sizeof(row2), "SPATIAL");
+        else if (look_upscaler == 2) snprintf(row2, sizeof(row2), "LINEAR");
+        if (look_sharpness <= 100) {
+            size_t n = strlen(row2);
+            snprintf(row2 + n, sizeof(row2) - n, "%sNET %u", n ? " | " : "", (unsigned)look_sharpness);
+        }
+        if (look_lift) {
+            size_t n = strlen(row2);
+            snprintf(row2 + n, sizeof(row2) - n, "%sLUM %u", n ? " | " : "", (unsigned)look_lift);
+        }
     }
 
     memset(hud, 0, sizeof(*hud));
@@ -2433,7 +2438,7 @@ static void present_fit_rect(
 // more not handed out); `now_ns`: this library's clock at the hand-out.
 struct present_args {
     u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
-    u64 hud, cap_hz, wait_ms, sharpness, lift, original;
+    u64 hud, cap_hz, wait_ms, sharpness, lift, original, upscaler;
     u64 now_ns;
     u64 calls[BT_COUNT][3];
     u64 slow_n, slow_lost;
@@ -2507,6 +2512,7 @@ static NTSTATUS present(void *p)
     look_sharpness = a->sharpness;
     look_lift = a->lift;
     look_original = a->original;
+    look_upscaler = a->upscaler;
     @autoreleasepool {
         bt_hand_out(a);
         if (!layer) return 0;

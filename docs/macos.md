@@ -109,10 +109,11 @@ Read from the keyboard while the game window is in front; these keys are not pas
 | `N` | Sharpness of the picture: 0.2, 0.4, 0.6, 0.8, then the title's own |
 | `B` | Shadow lift (brighter dark scenes): off, soft, strong |
 | `O` | Switch between the untouched picture and the set one, to compare |
+| `U` | MetalFX upscaler: temporal (reprojected, smooth but light trails), spatial (sharp but shimmers), bilinear |
 
 The overlay shows `CAP <n>` and `W <ms>` while they differ from the default. The starting values come from `MACBOX_METAL_FPS_OVERLAY`, `MACBOX_FRAME_HZ` and the `MACBOX_*_BUDGET_MS` variables. A cap above the title's own rate may make a title that counts frames run too fast.
 
-The picture settings are applied when the frame is shown, so they cost almost nothing. `tools/macos/run.sh` starts with `MACBOX_SHARPNESS=0.4` (0 to 1) and `MACBOX_SHADOW_LIFT=1` (0, 1 or 2). Unset both outside that script, or press `O`, for the title's own picture. The stretch to the window uses a bicubic filter; `MACBOX_PRESENT_FILTER=bilinear` restores the plain one. The overlay's third line shows `NET <percent>` and `LUM <level>`, or `IMAGE ORIGINE`.
+The picture settings are applied when the frame is shown, so they cost almost nothing. `tools/macos/run.sh` starts with `MACBOX_SHARPNESS=0.4` (0 to 1), `MACBOX_SHADOW_LIFT=1` (0, 1 or 2) and `MACBOX_FIDELITYFX_METALFX=temporal`. Unset the first two outside that script, or press `O`, for the title's own picture. `U` cycles the upscaler: temporal reprojects the previous frame (smooth, but leaves light trails), spatial is sharp but shimmers, bilinear is the plain fallback. The stretch to the window uses a bicubic filter; `MACBOX_PRESENT_FILTER=bilinear` restores the plain one. The overlay's third line shows `NET <percent>`, `LUM <level>` and `SPATIAL`/`LINEAR` (the upscaler, only when it is not temporal), or `IMAGE ORIGINE`.
 
 ## Running Tests Under Wine
 

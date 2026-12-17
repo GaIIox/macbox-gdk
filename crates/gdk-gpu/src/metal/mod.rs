@@ -637,6 +637,7 @@ impl Metal {
         args.sharpness = crate::controls::sharpness_percent().map_or(u64::MAX, u64::from);
         args.lift = u64::from(crate::controls::shadow_lift());
         args.original = u64::from(crate::controls::original());
+        args.upscaler = u64::from(crate::controls::upscaler_mode());
         {
             let _t = crate::diag_time::probed(crate::diag_time::Slot::PresentBridge);
             // SAFETY: the entry's struct.

@@ -1063,10 +1063,11 @@ pub(super) enum Control {
     Sharpness,
     ShadowLift,
     Original,
+    Upscaler,
 }
 
 /// The control a virtual key works: Tab; Page Up, keypad `+`; Page Down, keypad `-`;
-/// Home; P; N; B; O.
+/// Home; P; N; B; O; U.
 fn control(vk: u8) -> Option<Control> {
     Some(match vk {
         0x09 => Control::Hud,
@@ -1077,6 +1078,7 @@ fn control(vk: u8) -> Option<Control> {
         b'N' => Control::Sharpness,
         b'B' => Control::ShadowLift,
         b'O' => Control::Original,
+        b'U' => Control::Upscaler,
         _ => return None,
     })
 }
@@ -1131,6 +1133,10 @@ pub(super) fn apply(c: Control) {
         Control::Original => {
             let original = controls::toggle_original();
             tracing::info!(original, "hotkey: untouched picture");
+        }
+        Control::Upscaler => {
+            let mode = controls::cycle_upscaler();
+            tracing::info!(mode, "hotkey: upscaler");
         }
     }
 }

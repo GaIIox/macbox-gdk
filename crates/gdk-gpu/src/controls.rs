@@ -6,7 +6,7 @@
 //! `MACBOX_METAL_FPS_OVERLAY`, `MACBOX_FRAME_HZ`, and for the compile wait
 //! `MACBOX_GRAPHICS_BUDGET_MS`/`MACBOX_COMPUTE_BUDGET_MS`, which stay in
 //! force while the wait is on its default. The picture settings start from
-//! `MACBOX_SHARPNESS` and `MACBOX_SHADOW_LIFT`.
+//! `MACBOX_SHARPNESS`, `MACBOX_SHADOW_LIFT` and `MACBOX_FIDELITYFX_METALFX`.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -23,6 +23,10 @@ const TITLE: u32 = u32::MAX;
 
 /// Shadow lift levels: off, soft, strong.
 pub const LIFTS: u32 = 3;
+
+/// The MetalFX upscaler modes the upscaler key steps through: temporal,
+/// spatial, bilinear.
+pub const UPSCALERS: u32 = 3;
 
 /// How long a frame waits for a pipeline still compiling during play.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +66,8 @@ struct Controls {
     /// Percent, or `TITLE`.
     sharpness: AtomicU32,
     lift: AtomicU32,
+    /// The MetalFX upscaler mode: 0 temporal, 1 spatial, 2 bilinear.
+    upscaler: AtomicU32,
     /// The untouched picture, to compare: the settings above are set aside.
     original: AtomicBool,
 }
@@ -76,6 +82,15 @@ fn parse_sharpness(value: Option<&str>) -> u32 {
 
 fn parse_lift(value: Option<&str>) -> u32 {
     value.and_then(|v| v.parse::<u32>().ok()).filter(|&l| l < LIFTS).unwrap_or(0)
+}
+
+/// `MACBOX_FIDELITYFX_METALFX`: the upscaler mode; anything else is temporal.
+fn parse_upscaler(value: Option<&str>) -> u32 {
+    match value.map(str::trim) {
+        Some("spatial") => 1,
+        Some("bilinear") => 2,
+        _ => 0,
+    }
 }
 
 fn next_sharpness(current: u32) -> u32 {
@@ -100,6 +115,7 @@ fn controls() -> &'static Controls {
         wait: AtomicU32::new(CompileWait::Default as u32),
         sharpness: AtomicU32::new(parse_sharpness(std::env::var("MACBOX_SHARPNESS").ok().as_deref())),
         lift: AtomicU32::new(parse_lift(std::env::var("MACBOX_SHADOW_LIFT").ok().as_deref())),
+        upscaler: AtomicU32::new(parse_upscaler(std::env::var("MACBOX_FIDELITYFX_METALFX").ok().as_deref())),
         original: AtomicBool::new(false),
     })
 }
@@ -195,6 +211,19 @@ pub fn cycle_shadow_lift() -> u32 {
     next
 }
 
+/// The MetalFX upscaler mode in force: 0 temporal, 1 spatial, 2 bilinear.
+pub fn upscaler_mode() -> u32 {
+    controls().upscaler.load(Relaxed)
+}
+
+/// The next upscaler mode, leaving the untouched picture.
+pub fn cycle_upscaler() -> u32 {
+    controls().original.store(false, Relaxed);
+    let next = (controls().upscaler.load(Relaxed) + 1) % UPSCALERS;
+    controls().upscaler.store(next, Relaxed);
+    next
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +258,15 @@ mod tests {
         }
         assert_eq!(parse_lift(Some("2")), 2);
         assert_eq!(parse_lift(Some("9")), 0);
+    }
+
+    #[test]
+    fn the_upscaler_mode_defaults_to_temporal() {
+        assert_eq!(parse_upscaler(None), 0);
+        assert_eq!(parse_upscaler(Some("temporal")), 0);
+        assert_eq!(parse_upscaler(Some("spatial")), 1);
+        assert_eq!(parse_upscaler(Some("bilinear")), 2);
+        assert_eq!(parse_upscaler(Some("x")), 0);
     }
 
     #[test]
