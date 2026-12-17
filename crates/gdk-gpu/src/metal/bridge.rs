@@ -19,7 +19,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 20;
+pub(crate) const ABI: u64 = 30;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +45,228 @@ pub(crate) enum Call {
     NewBuffer = 16,
     #[cfg(all(test, macbox_dxc_metal))]
     ArchiveStats = 17,
+    ThreadQos = 18,
+    ThreadCpu = 19,
+    TaskEvents = 20,
+    /// the heartbeat probe (`crate::diag_heartbeat`).
+    HeartbeatStart = 21,
+    HeartbeatTake = 22,
+    HeartbeatCost = 23,
+    /// the memory account (`crate::diag_acct`).
+    AcctRead = 24,
+    AcctWalk = 25,
+}
+
+/// `crate::diag_acct`: the bridge's `AL_*` ledger entries (by name
+/// from xnu's per-task ledger template), `AV_*` task_vm_info words, `AR_*`
+/// rusage words, malloc zones handed out, zone name bytes, `AM_*` Metal
+/// counters and `AK_*` object kinds; same order as in metal-bridge.sh.
+pub(crate) const ACCT_LED: usize = 30;
+pub(crate) const ACCT_VM: usize = 25;
+pub(crate) const ACCT_RU: usize = 7;
+pub(crate) const ACCT_MZ: usize = 16;
+pub(crate) const ACCT_MZ_NAME: usize = 24;
+pub(crate) const ACCT_MTL: usize = 29;
+pub(crate) const ACCT_KINDS: usize = 11;
+pub(crate) const ACCT_TAGS: usize = 256;
+
+/// The process's memory as the bridge reads it (`acct_read`): `ok` bits 0-4
+/// for ledger, task_vm_info, rusage, malloc zones, Metal; each part's ns;
+/// then the parts (indices: `crate::diag_acct`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AcctReadArgs {
+    pub(crate) ok: u64,
+    pub(crate) ns: [u64; 5],
+    pub(crate) led: [i64; ACCT_LED],
+    pub(crate) vm: [u64; ACCT_VM],
+    pub(crate) ru: [u64; ACCT_RU],
+    pub(crate) mz_n: u64,
+    pub(crate) mz: [[u64; 3]; ACCT_MZ],
+    pub(crate) mz_name: [[u8; ACCT_MZ_NAME]; ACCT_MZ],
+    pub(crate) mtl: [u64; ACCT_MTL],
+    pub(crate) made: [u64; ACCT_KINDS],
+    pub(crate) gone: [u64; ACCT_KINDS],
+}
+const _: () = assert!(size_of::<AcctReadArgs>() == 1728);
+
+impl Default for AcctReadArgs {
+    fn default() -> Self {
+        AcctReadArgs {
+            ok: 0,
+            ns: [0; 5],
+            led: [0; ACCT_LED],
+            vm: [0; ACCT_VM],
+            ru: [0; ACCT_RU],
+            mz_n: 0,
+            mz: [[0; 3]; ACCT_MZ],
+            mz_name: [[0; ACCT_MZ_NAME]; ACCT_MZ],
+            mtl: [0; ACCT_MTL],
+            made: [0; ACCT_KINDS],
+            gone: [0; ACCT_KINDS],
+        }
+    }
+}
+
+/// The whole map by VM tag (`acct_walk`): per tag virtual, resident, dirty,
+/// swapped bytes and regions; the walk's ns, regions, longest single call.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AcctWalkArgs {
+    pub(crate) ok: u64,
+    pub(crate) ns: u64,
+    pub(crate) regions: u64,
+    pub(crate) max_call_ns: u64,
+    pub(crate) tag: [[u64; 5]; ACCT_TAGS],
+}
+const _: () = assert!(size_of::<AcctWalkArgs>() == 10272);
+
+impl Default for AcctWalkArgs {
+    fn default() -> Self {
+        AcctWalkArgs { ok: 0, ns: 0, regions: 0, max_call_ns: 0, tag: [[0; 5]; ACCT_TAGS] }
+    }
+}
+
+/// `crate::diag_heartbeat`: the bridge's legs, in its `HB_*` order
+/// (R, P, M, T, S, L).
+pub(crate) const HB_LEGS: usize = 6;
+
+/// Starts the bridge's heartbeat thread (`heartbeat_start`): the period in;
+/// out what it chose (ring samples, S's ns and every how many wakes it
+/// spins, the QoS class asked and got, the page and pool sizes, whether the
+/// process runs under Rosetta).
+#[repr(C)]
+pub(crate) struct HeartbeatStartArgs {
+    pub(crate) period_us: u64,
+    pub(crate) ok: u64,
+    pub(crate) cap: u64,
+    pub(crate) spin_ns: u64,
+    pub(crate) spin_every: u64,
+    pub(crate) qos_asked: u64,
+    pub(crate) qos_got: u64,
+    pub(crate) page: u64,
+    pub(crate) pool_pages: u64,
+    pub(crate) translated: u64,
+    pub(crate) err: [u8; 128],
+}
+
+/// The bridge legs' samples since the last take (`heartbeat_take`; `n_s`
+/// of them with S): per leg max and p99 (ns), the worst single sample (leg,
+/// ns, its rise above its leg's minimum, wall-clock ns, ns before the call),
+/// drops, overruns and errors since the last take,
+/// `MTLDevice.currentAllocatedSize` and its read's ns.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HeartbeatTakeArgs {
+    pub(crate) ok: u64,
+    pub(crate) n: u64,
+    pub(crate) n_s: u64,
+    pub(crate) max: [u64; HB_LEGS],
+    pub(crate) p99: [u64; HB_LEGS],
+    pub(crate) worst_leg: u64,
+    pub(crate) worst_ns: u64,
+    pub(crate) worst_rise: u64,
+    pub(crate) worst_wall_ns: u64,
+    pub(crate) worst_ago_ns: u64,
+    pub(crate) dropped: u64,
+    pub(crate) overruns: u64,
+    pub(crate) errors: u64,
+    pub(crate) gcur: u64,
+    pub(crate) gcur_ns: u64,
+}
+
+/// The bridge probe's cost so far (`heartbeat_cost`): its thread's CPU, how
+/// long it has run, samples taken and drained, drops, overruns, errors, pool
+/// remaps and the longest, the longest `currentAllocatedSize` read.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct HeartbeatCostArgs {
+    pub(crate) ok: u64,
+    pub(crate) cpu_ns: u64,
+    pub(crate) run_ns: u64,
+    pub(crate) samples: u64,
+    pub(crate) drained: u64,
+    pub(crate) dropped: u64,
+    pub(crate) overruns: u64,
+    pub(crate) errors: u64,
+    pub(crate) recycles: u64,
+    pub(crate) recycle_max_ns: u64,
+    pub(crate) gcur_max_ns: u64,
+}
+
+/// The calling thread's processor time (`thread_cpu`): user + system, ns.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadCpuArgs {
+    pub(crate) ns: u64,
+    pub(crate) ok: u64,
+}
+
+/// Set once [`Call::Init`] accepted our [`ABI`]: only then may entries the
+/// library may lack (an older library has fewer, and Wine does not check
+/// the index) be called from anywhere.
+pub(crate) static ABI_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// mac: the calling thread's processor time so far (ns, user + system),
+/// through the library; `None` before the Metal backend started (or
+/// without it). Never loads anything: no loader call, no lock.
+#[inline]
+pub(crate) fn thread_cpu_ns() -> Option<u64> {
+    if !ABI_OK.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let bridge = SHARED.get()?;
+    let mut a = ThreadCpuArgs::default();
+    // SAFETY: the entry's struct; the library's ABI was checked at init.
+    let status = unsafe { bridge.call(Call::ThreadCpu, &mut a) };
+    (status == 0 && a.ok != 0).then_some(a.ns)
+}
+
+/// mac: the process's and the machine's VM counters (`task_events`): the
+/// process's faults, pageins, cow_faults, csw (`task_info(TASK_EVENTS_INFO)`,
+/// 32-bit counters), the machine's pageins, decompressions, compressions,
+/// swapins (`host_statistics64(HOST_VM_INFO64)`); `ok` bit 0 / 1: each read.
+/// `host`, from the same machine read: free, wired and
+/// compressor-occupied pages, and the host page size.
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct TaskEventsArgs {
+    pub(crate) v: [u64; 8],
+    pub(crate) ok: u64,
+    pub(crate) host: [u64; 4],
+}
+
+/// mac: [`TaskEventsArgs`]'s counters now (`crate::diag_step`'s `vm=`), if
+/// both reads worked; `None` before the Metal backend started.
+pub(crate) fn task_events() -> Option<[u64; 8]> {
+    task_events_host().map(|(v, _)| v)
+}
+
+/// mac: [`task_events`] with the machine's pages (`host`).
+pub(crate) fn task_events_host() -> Option<([u64; 8], [u64; 4])> {
+    if !ABI_OK.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let bridge = SHARED.get()?;
+    let mut a = TaskEventsArgs::default();
+    // SAFETY: the entry's struct; the library's ABI was checked at init.
+    let status = unsafe { bridge.call(Call::TaskEvents, &mut a) };
+    (status == 0 && a.ok == 3).then_some((a.v, a.host))
+}
+
+/// Request to set the calling Darwin thread's QoS class and optional Mach
+/// real-time time-constraint policy (`set_thread_qos`).
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct ThreadQosArgs {
+    pub(crate) qos_class: u64,
+    pub(crate) relative: u64,
+    pub(crate) rt_period_ns: u64,
+    pub(crate) rt_comp_ns: u64,
+    pub(crate) rt_constraint_ns: u64,
+    pub(crate) ok: u64,
+    pub(crate) qos_rc: u64,
+    pub(crate) rt_kr: u64,
 }
 
 /// A shared, untracked Metal buffer (`make_buffer`).
@@ -146,6 +368,140 @@ pub(crate) struct PresentArgs {
     pub(crate) sharpness: u64,
     pub(crate) lift: u64,
     pub(crate) original: u64,
+    /// The library's clock (ns) when it filled the call timers (0: off).
+    pub(crate) now_ns: u64,
+    /// mac: per call kind ([`CALL_NAMES`]) since the last present: count,
+    /// total ns, longest ns (`MACBOX_METAL_STATS`).
+    pub(crate) calls: [[u64; 3]; CALL_KINDS],
+    /// Calls of 1 ms or more since the last present: how many are in
+    /// `slow`, and how many more were not handed out.
+    pub(crate) slow_n: u64,
+    pub(crate) slow_lost: u64,
+    /// Kind, end (library ns), length (ns), Darwin thread id.
+    pub(crate) slow: [[u64; 4]; SLOW_OUT],
+    /// mac: this call's parts in ns ([`PRESENT_PHASES`]' slots).
+    pub(crate) ph: [u64; 7],
+    /// mac: 1 once the residency words below were filled.
+    pub(crate) res_ok: u64,
+    /// Residency commits since the last present, and the first
+    /// [`crate::diag_mem::REC_OUT`] of them: path | set << 8, adds, removes,
+    /// add bytes, remove bytes, ns.
+    pub(crate) res_n: u64,
+    pub(crate) res: [[u64; 6]; crate::diag_mem::REC_OUT],
+    /// Per path since start: commits, adds, removes, their bytes, ns,
+    /// removal-only commits, removals carried by commits with additions,
+    /// ns of the removal-only commits.
+    pub(crate) res_tot: [[u64; crate::diag_mem::TOT]; crate::diag_mem::PATHS],
+    /// Removals applied but not committed: count, bytes; then 4 words for
+    /// `MACBOX_RES_REMOVE_LAZY` (zero without it).
+    pub(crate) lazy: [u64; 6],
+    /// In: the bytes the protections hold back outside the
+    /// bridge (`MACBOX_HELD_LIMIT_MIB` is shared with its pending removals).
+    pub(crate) held: u64,
+}
+
+/// mac: the slots of [`PresentArgs::ph`], in order.
+pub(crate) const PRESENT_PHASES: [crate::diag_time::Slot; 7] = {
+    use crate::diag_time::Slot::*;
+    [
+        PresentBridgeLock,
+        PresentBridgeDrawable,
+        PresentBridgeCbNew,
+        PresentBridgeResLock,
+        PresentBridgeResCommit,
+        PresentBridgeMfx,
+        PresentBridgeCbCommit,
+    ]
+};
+
+/// mac: the slots of [`SubmitArgs::ph`], in order.
+pub(crate) const SUBMIT_PHASES: [crate::diag_time::Slot; 12] = {
+    use crate::diag_time::Slot::*;
+    [
+        SwBatchCommitLock,
+        SwBatchCommitCbNew,
+        SwBatchCommitResLock,
+        SwBatchCommitResCommit,
+        SwBatchCommitDraw,
+        SwBatchCommitDispatch,
+        SwBatchCommitIndirect,
+        SwBatchCommitCopy,
+        SwBatchCommitPass,
+        SwBatchCommitState,
+        SwBatchCommitUpscale,
+        SwBatchCommitCbCommit,
+    ]
+};
+
+/// mac: a bridge call's parts (ns) into their timer slots (with
+/// the timers on; one call each with a part above 0).
+pub(crate) fn add_phases(slots: &[crate::diag_time::Slot], ns: &[u64]) {
+    if !crate::diag_time::on() {
+        return;
+    }
+    let npt = crate::diag_time::ns_per_tick();
+    for (&slot, &v) in slots.iter().zip(ns) {
+        if v != 0 {
+            crate::diag_time::add_ticks(slot, ((v as f64 / npt) as u64).max(1));
+        }
+    }
+}
+
+/// mac: the library's timed call kinds, in its `BT_*` order.
+pub(crate) const CALL_NAMES: [&str; CALL_KINDS] = [
+    "res_commit_main",
+    "res_commit_wraps",
+    "res_add",
+    "res_remove",
+    "wrap",
+    "wrap_retry",
+    "new_buffer",
+    "new_texture",
+    "new_heap",
+    "cb_commit",
+    "event_wait",
+    "compiler_wait",
+    "next_drawable",
+    "mfx_encode",
+    "archive_add",
+    "archive_save",
+    "res_commit_eager_main",
+    "res_commit_eager_wraps",
+    // the submit and present calls' parts (metal-bridge.sh `BT_SUBMIT`..).
+    "submit",
+    "submit_lock",
+    "present",
+    "present_lock",
+    "cb_new",
+    "res_lock",
+    "k_draw",
+    "k_dispatch",
+    "k_indirect",
+    "k_copy",
+    "k_pass",
+    "k_state",
+    "k_upscale",
+];
+pub(crate) const CALL_KINDS: usize = 31;
+/// Slow calls handed out per present at most (`BT_SLOW_OUT`).
+pub(crate) const SLOW_OUT: usize = 16;
+
+/// mac: `b.<name>=<ms>(n=<calls>,max=<ms>)` for each call kind with at
+/// least `min_ms` in `calls` (space-separated; empty if none).
+pub(crate) fn calls_text(calls: &[[u64; 3]; CALL_KINDS], min_ms: f64) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for (name, [n, ns, max]) in CALL_NAMES.iter().zip(calls) {
+        let ms = *ns as f64 / 1e6;
+        if *n == 0 || ms < min_ms {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let _ = write!(out, "b.{name}={ms:.1}(n={n},max={:.1})", *max as f64 / 1e6);
+    }
+    out
 }
 
 #[repr(C)]
@@ -266,6 +622,14 @@ pub(crate) struct SubmitArgs {
     pub(crate) ok: u64,
     pub(crate) serial: u64,
     pub(crate) bad: u64,
+    /// mac: this call's parts in ns ([`SUBMIT_PHASES`]' slots).
+    pub(crate) ph: [u64; 12],
+    /// mac (`MACBOX_DRAIN_BEFORE`): drain commands met, those with nothing
+    /// encoded before them (no command buffer committed), and the ns spent
+    /// in them (commit, new command buffer and, with `:wait`, the wait).
+    pub(crate) drains: u64,
+    pub(crate) drain_empty: u64,
+    pub(crate) drain_ns: u64,
 }
 
 #[repr(C)]
@@ -369,9 +733,46 @@ type UnixCall = unsafe extern "system" fn(u64, u32, *mut c_void) -> i32;
 type QueryMemory = unsafe extern "system" fn(*mut c_void, *const c_void, i32, *mut c_void, usize, *mut usize) -> i32;
 
 /// The loaded library.
+#[derive(Clone, Copy)]
 pub(crate) struct Bridge {
     handle: u64,
     unix_call: UnixCall,
+}
+
+static SHARED: std::sync::OnceLock<Bridge> = std::sync::OnceLock::new();
+
+/// The library once loaded (`crate::diag_heartbeat`'s start); `None` before.
+pub(crate) fn shared() -> Option<Bridge> {
+    SHARED.get().copied()
+}
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (0x21)
+/// and optionally Mach `THREAD_TIME_CONSTRAINT_POLICY` (when `realtime` is
+/// true) through the Metal Unix bridge so Apple Silicon keeps it on P-cores.
+/// Returns `(ok, status, qos_rc, rt_kr)`.
+pub(crate) fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    const QOS_CLASS_USER_INTERACTIVE: u64 = 0x21;
+    let bridge = if let Some(&b) = SHARED.get() {
+        b
+    } else if let Ok(b) = Bridge::load() {
+        let _ = SHARED.set(b);
+        b
+    } else {
+        return (false, -1, -1, -1);
+    };
+    let mut args = ThreadQosArgs {
+        qos_class: QOS_CLASS_USER_INTERACTIVE,
+        relative: 0,
+        rt_period_ns: if realtime { 5_333_333 } else { 0 },
+        rt_comp_ns: if realtime { 4_800_000 } else { 0 },
+        rt_constraint_ns: if realtime { 5_200_000 } else { 0 },
+        ok: 0,
+        qos_rc: 0,
+        rt_kr: 0,
+    };
+    // SAFETY: `ThreadQosArgs` matches `struct thread_qos_args` in `metal-bridge.sh`.
+    let status = unsafe { bridge.call(Call::ThreadQos, &mut args) };
+    (status == 0 && args.ok != 0, status, args.qos_rc as i64, args.rt_kr as i64)
 }
 
 /// `NtQueryVirtualMemory`'s class for a module's unix library (Wine's
@@ -418,7 +819,9 @@ impl Bridge {
                      macbox_metal.so in x86_64-unix beside its folder on WINEDLLPATH?"
                 ));
             }
-            Ok(Bridge { handle, unix_call: std::mem::transmute(call) })
+            let bridge = Bridge { handle, unix_call: std::mem::transmute(call) };
+            let _ = SHARED.set(bridge);
+            Ok(bridge)
         }
     }
 

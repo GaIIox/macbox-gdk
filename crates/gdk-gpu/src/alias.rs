@@ -861,7 +861,7 @@ impl MetalPhysicalHeap {
         if len == 0 || !len.is_multiple_of(PAGE) {
             return None;
         }
-        let buf = crate::metal::metal()?.new_buffer(len)?;
+        let buf = crate::metal::metal()?.new_buffer_for(len, crate::diag_acct::Purpose::Physical)?;
         Some(Self {
             handle: buf.handle,
             gpu: buf.gpu,
@@ -914,6 +914,7 @@ impl MetalPhysicalHeap {
 /// # Safety
 /// The caller owns the committed reservation covering `[at, at + len)`.
 pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemDetachView);
     if at == 0 || len == 0 || !at.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
         return false;
     }
@@ -923,7 +924,7 @@ pub unsafe fn metal_detach_view(at: usize, len: usize) -> bool {
 
 impl Drop for MetalPhysicalHeap {
     fn drop(&mut self) {
-        crate::metal::memory::bury(self.handle);
+        crate::metal::memory::bury_as(self.handle, crate::metal::memory::Kind::Buffer, self.len as u64);
     }
 }
 

@@ -781,6 +781,7 @@ pub(crate) extern "system" fn create_heap(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateHeap);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -814,6 +815,7 @@ extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
 extern "system" fn heap_release(this: This) -> u32 {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevReleaseResource);
     object::release_boxed::<Heap>(this)
 }
 extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
@@ -2580,6 +2582,7 @@ pub(crate) extern "system" fn create_committed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateResource);
     // SAFETY: the title passes both descriptions (null is tolerated).
     let (Some(&heap), Some(&desc)) = (unsafe { (heap.as_ref(), desc.as_ref()) }) else {
         return E_INVALIDARG;
@@ -2688,6 +2691,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateResource);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -2734,6 +2738,12 @@ const PLACED_SHARDS: usize = 64;
 #[cfg(windows)]
 static PLACED_TEXTURES: [std::sync::RwLock<std::collections::BTreeMap<(u64, [u32; 14]), usize>>; PLACED_SHARDS] =
     [const { std::sync::RwLock::new(std::collections::BTreeMap::new()) }; PLACED_SHARDS];
+
+/// mac (`crate::diag_acct`): placed-texture keys (each shard's read lock in turn).
+#[cfg(windows)]
+pub(crate) fn placed_count() -> usize {
+    PLACED_TEXTURES.iter().map(|s| s.read().unwrap_or_else(|e| e.into_inner()).len()).sum()
+}
 
 #[cfg(windows)]
 #[inline]
@@ -2902,6 +2912,7 @@ pub(crate) extern "system" fn create_placed(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevCreateResource);
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -2949,6 +2960,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::DevReleaseResource);
     object::release_boxed::<Resource>(this)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
@@ -3068,6 +3080,12 @@ static RESOURCE_FUNCTIONS: Table<32> = {
 /// `format`, console layout `layout` (1 linear), one mip.
 #[cfg(all(test, windows))]
 pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) -> This {
+    test_texture_mips(width, height, format, layout, 1)
+}
+
+/// [`test_texture`] with `mips` levels.
+#[cfg(all(test, windows))]
+pub(crate) fn test_texture_mips(width: u64, height: u32, format: u32, layout: u32, mips: u16) -> This {
     let heap = HeapProperties {
         kind: 1,
         cpu_pages: 0,
@@ -3081,7 +3099,7 @@ pub(crate) fn test_texture(width: u64, height: u32, format: u32, layout: u32) ->
         width,
         height,
         depth_or_array_size: 1,
-        mip_levels: 1,
+        mip_levels: mips,
         format,
         sample_count: 1,
         sample_quality: 0,

@@ -58,10 +58,14 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 #include <mach/mach_vm.h>
 #include <os/lock.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+#include <signal.h>
+#include <sys/time.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -69,8 +73,140 @@ trap 'rm -f "$so_tmp" "$dll_tmp"' EXIT
 typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
+// Call timers (`MACBOX_METAL_STATS`): count, total and longest of each kind
+// of slow Metal call, per 5 s window (the "calls/5s" line) and per frame
+// (handed to the caller by `present`, for its long-frame line), plus a ring
+// of the calls of 1 ms or more (also handed out by `present`). Off: one
+// load of a static per call. The order is the caller's (gdk-gpu
+// metal/bridge.rs `CALL_NAMES`).
+enum {
+    BT_RES_COMMIT_MAIN, BT_RES_COMMIT_WRAPS, BT_RES_ADD, BT_RES_REMOVE,
+    BT_WRAP, BT_WRAP_RETRY, BT_NEW_BUFFER, BT_NEW_TEXTURE, BT_NEW_HEAP,
+    BT_CB_COMMIT, BT_EVENT_WAIT, BT_COMPILER_WAIT, BT_NEXT_DRAWABLE,
+    BT_MFX_ENCODE, BT_ARCHIVE_ADD, BT_ARCHIVE_SAVE,
+    // MACBOX_METAL_RES_EAGER's helper commits (the submit/present path's stay above).
+    BT_RES_COMMIT_EAGER_MAIN, BT_RES_COMMIT_EAGER_WRAPS,
+    // the submit and present calls' parts (also handed
+    // back per call in their argument structs: `ph`). submit_lock is the
+    // wait for the submit lock (submit), present_lock the present's wait for
+    // it; cb_new a new command buffer (a wait when the queue's in-flight
+    // limit is reached); res_lock a wait for the residency lock on those
+    // paths; k_* the submit's command stream by kind, each command timed from
+    // its start to the next's (encoder changes it caused included).
+    BT_SUBMIT, BT_SUBMIT_LOCK, BT_PRESENT, BT_PRESENT_LOCK, BT_CB_NEW, BT_RES_LOCK,
+    BT_K_DRAW, BT_K_DISPATCH, BT_K_INDIRECT, BT_K_COPY, BT_K_PASS, BT_K_STATE, BT_K_UPSCALE,
+    BT_COUNT
+};
+static const char *const bt_names[BT_COUNT] = {
+    "res_commit_main", "res_commit_wraps", "res_add", "res_remove",
+    "wrap", "wrap_retry", "new_buffer", "new_texture", "new_heap",
+    "cb_commit", "event_wait", "compiler_wait", "next_drawable",
+    "mfx_encode", "archive_add", "archive_save",
+    "res_commit_eager_main", "res_commit_eager_wraps",
+    "submit", "submit_lock", "present", "present_lock", "cb_new", "res_lock",
+    "k_draw", "k_dispatch", "k_indirect", "k_copy", "k_pass", "k_state", "k_upscale",
+};
+struct btimer { _Atomic u64 n, ns, max, fn, fns, fmax; };
+static struct btimer btimers[BT_COUNT];
+#define BT_SLOW_RING 64
+#define BT_SLOW_OUT 16
+// A slow call: sequence (index + 1, written last), kind, end (ns), length
+// (ns), the Darwin thread id.
+static _Atomic u64 bt_slow[BT_SLOW_RING][5];
+static _Atomic u64 bt_slow_head;
+static int bt_on = -1;
+// MACBOX_DIAG_PHASES=1 (with the call timers): the submit's per-command
+// k_* timing (one clock read per stream command, under the submit lock).
+static int bt_kinds;
+static mach_timebase_info_data_t bt_base;
+
+static inline u64 bt_begin(void)
+{
+    if (bt_on < 0) {
+        const char *v = getenv("MACBOX_METAL_STATS");
+        mach_timebase_info(&bt_base);
+        bt_on = (v && v[0] && atoi(v) != 0) ? 1 : 0;
+        const char *k = getenv("MACBOX_DIAG_PHASES");
+        bt_kinds = bt_on && k && k[0] && atoi(k) != 0;
+    }
+    return bt_on ? mach_absolute_time() : 0;
+}
+
+static inline void bt_max(_Atomic u64 *m, u64 v)
+{
+    u64 prev = atomic_load_explicit(m, memory_order_relaxed);
+    while (v > prev && !atomic_compare_exchange_weak_explicit(m, &prev, v, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+// Returns the call's ns (0 with the timers off).
+static inline u64 bt_end(int k, u64 t0)
+{
+    if (!t0) return 0;
+    u64 t1 = mach_absolute_time();
+    u64 ns = (t1 - t0) * bt_base.numer / bt_base.denom;
+    struct btimer *b = &btimers[k];
+    atomic_fetch_add_explicit(&b->n, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->ns, ns, memory_order_relaxed);
+    bt_max(&b->max, ns);
+    atomic_fetch_add_explicit(&b->fn, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->fns, ns, memory_order_relaxed);
+    bt_max(&b->fmax, ns);
+    // The ring of slow calls keeps the older kinds only (the submit and
+    // present calls' parts are whole calls or nested parts: they would push
+    // those out).
+    if (ns >= 1000000ull && k < BT_SUBMIT) {
+        u64 idx = atomic_fetch_add_explicit(&bt_slow_head, 1, memory_order_relaxed);
+        _Atomic u64 *e = bt_slow[idx % BT_SLOW_RING];
+        u64 tid = 0;
+        pthread_threadid_np(NULL, &tid);
+        atomic_store_explicit(&e[0], 0, memory_order_relaxed);
+        atomic_store_explicit(&e[1], (u64)k, memory_order_relaxed);
+        atomic_store_explicit(&e[2], t1 * bt_base.numer / bt_base.denom, memory_order_relaxed);
+        atomic_store_explicit(&e[3], ns, memory_order_relaxed);
+        atomic_store_explicit(&e[4], tid, memory_order_relaxed);
+        atomic_store_explicit(&e[0], idx + 1, memory_order_release);
+    }
+    return ns;
+}
+
+// `n` calls of kind `k` totalling `ns`, the longest `max` (no slow-ring entry).
+static void bt_add(int k, u64 n, u64 ns, u64 max)
+{
+    if (!n) return;
+    struct btimer *b = &btimers[k];
+    atomic_fetch_add_explicit(&b->n, n, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->ns, ns, memory_order_relaxed);
+    bt_max(&b->max, max);
+    atomic_fetch_add_explicit(&b->fn, n, memory_order_relaxed);
+    atomic_fetch_add_explicit(&b->fns, ns, memory_order_relaxed);
+    bt_max(&b->fmax, max);
+}
+
+// ns since `t0` (a `bt_begin`), not counted anywhere.
+static inline u64 bt_since(u64 t0)
+{
+    return t0 ? (mach_absolute_time() - t0) * bt_base.numer / bt_base.denom : 0;
+}
+
+// The 5 s line of the call timers: `name=n/total_ms/max_ms` for each kind
+// that ran; resets the window.
+static void bt_report(double seconds)
+{
+    if (bt_on <= 0) return;
+    char line[2048];
+    int at = snprintf(line, sizeof(line), "macbox_metal: calls/5s (%.1fs):", seconds);
+    for (int k = 0; k < BT_COUNT && at > 0 && at < (int)sizeof(line); k++) {
+        u64 n = atomic_exchange(&btimers[k].n, 0);
+        u64 ns = atomic_exchange(&btimers[k].ns, 0);
+        u64 mx = atomic_exchange(&btimers[k].max, 0);
+        if (!n) continue;
+        at += snprintf(line + at, sizeof(line) - at, " %s=%llu/%.2f/%.2f", bt_names[k], n, ns * 1e-6, mx * 1e-6);
+    }
+    fprintf(stderr, "%s\n", line);
+}
+
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 20
+#define ABI 30
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -85,8 +221,416 @@ static int rfence_armed;
 static int render_barrier_pending;
 static id<MTLResidencySet> residency;
 static os_unfair_lock residency_lock = OS_UNFAIR_LOCK_INIT;
-static int residency_added;
-static u64 residency_removed;
+// Wraps of title memory and standalone textures come and go every frame. A
+// commit makes the driver wire a set's memory again, which takes hundreds of
+// ms for the big set (heaps, the title's physical memory): they live in a
+// set of their own, marked with `churn_key`.
+static id<MTLResidencySet> residency_churn;
+static const char churn_key;
+// res_lazy: begin (plain C: tools/macos/tests/res-lazy.sh compiles this block alone)
+// Each residency set's (0 main, 1 churn) state under `residency_lock`:
+// additions since its last commit, removals applied (`removeAllocation`)
+// since then, and  removals queued but not applied yet.
+struct res_set {
+    int added;
+    unsigned long long removed, queued, queued_bytes;
+};
+// Commit paths (records, totals): batch, the batch's flush before a MetalFX
+// split, present, the present's frame-generation commits, the eager helper,
+// the batch's flush at a MACBOX_DRAIN_BEFORE drain (K_DRAIN).
+enum { RP_BATCH, RP_MFX, RP_PRESENT, RP_PRESENT_FG, RP_HELPER, RP_DRAIN, RP_PATHS };
+// MACBOX_RES_REMOVE_LAZY=1 (default off). A removal no longer
+// goes into its set when the object is released; it waits in the set's
+// queue (the object retained: alive and resident, as a removed but
+// uncommitted allocation is). Slices of at most `slice` queued removals
+// (MACBOX_RES_REMOVE_SLICE, 256) are applied and committed:
+//  - with every commit of that set that has additions (any path);
+//  - at a present whose frame so far is shorter than `long_ns`
+//    (MACBOX_RES_REMOVE_LONG_MS, 50) and with today's count pending (64, or
+//    1 on every 32nd frame): a small removal-only commit. A frame that is
+//    long already gets none (stat[3]).
+// All of them at once, on any path, when everything held back (the queue's
+// and the applied removals' bytes, plus what the caller's caps hold) reaches
+// `limit` (MACBOX_HELD_LIMIT_MIB, 1024): today's full removal commit. That
+// bounds the wait: removals wait only while frames are long and no set adds,
+// and never past the byte limit. `stat`: slices committed by presents,
+// removals carried by commits with additions, byte-limit commits, long
+// frames that skipped a slice.
+struct res_lazy {
+    int on;
+    unsigned long long slice, limit, long_ns, stat[4];
+};
+// The set operations a commit uses (the bridge's real ones; the test's fakes).
+struct res_ops_cb {
+    void *ctx;
+    // Applies (removeAllocation) the `n` oldest queued removals of `set`.
+    void (*apply)(void *ctx, int set, unsigned long long n);
+    // Commits `set` (from `path`).
+    void (*commit)(void *ctx, int set, int path);
+};
+// Commits each set with additions, or with at least `removed_min` (> 0)
+// applied removals; with `z->on`, applies queued removals as above first.
+// `frame_ns`: the present's frame so far; `held`: everything held back
+// (bytes). Returns the commits made. With `z->on` 0 this is exactly the
+// commit rule the bridge always had.
+static int res_commit_sets(struct res_lazy *z, struct res_set s[2], unsigned long long removed_min, int path,
+                           unsigned long long frame_ns, unsigned long long held, const struct res_ops_cb *ops)
+{
+    int n = 0;
+    int lazy = z->on;
+    int fallback = lazy && (s[0].queued || s[1].queued) && held >= z->limit;
+    if (fallback) z->stat[2]++;
+    for (int k = 0; k < 2; k++) {
+        struct res_set *t = &s[k];
+        unsigned long long take = 0;
+        if (lazy && t->queued) {
+            unsigned long long slice = t->queued < z->slice ? t->queued : z->slice;
+            if (fallback) {
+                take = t->queued;
+            } else if (t->added) {
+                take = slice;
+                z->stat[1] += take;
+            } else if (path == RP_PRESENT && removed_min && t->queued >= removed_min) {
+                if (frame_ns < z->long_ns) {
+                    take = slice;
+                    z->stat[0]++;
+                } else {
+                    z->stat[3]++;
+                }
+            }
+            if (take) {
+                ops->apply(ops->ctx, k, take);
+                t->queued -= take;
+                t->removed += take;
+            }
+        }
+        if (t->added || (removed_min && t->removed >= removed_min) || take) {
+            ops->commit(ops->ctx, k, path);
+            t->added = 0;
+            t->removed = 0;
+            n++;
+        }
+    }
+    return n;
+}
+// res_lazy: end
+static struct res_set res_sets[2];
+#define residency_added (res_sets[0].added)
+#define residency_removed (res_sets[0].removed)
+#define churn_added (res_sets[1].added)
+#define churn_removed (res_sets[1].removed)
+static struct res_lazy res_lazy = { 0, 256, 1024ull << 20, 50000000ull, { 0, 0, 0, 0 } };
+static u64 res_cur_frame, res_held_other, res_frame_ns, res_last_present_ns;
+// Residency variants, each off by default (all off: the code above and below
+// behaves as before).
+// MACBOX_METAL_RES_DEFER=1: an add or remove that finds `residency_lock`
+// taken (a commit in flight, 30-190 ms in streaming bursts) queues its
+// change here instead of waiting; whoever takes the lock next applies the
+// queue first, in order, so every change reaches its set before the next
+// commit, and so before any command buffer committed after it. The sets'
+// methods are not thread-safe: only the lock holder touches them.
+// MACBOX_METAL_RES_EAGER=1 (implies DEFER): a helper thread commits the
+// wraps set's new additions soon after they land, under the submit lock like
+// every other commit, but only while no submit or present holds it (and none
+// has for `MACBOX_METAL_RES_EAGER_QUIET_US`, default 2000): the wiring
+// happens in the submit worker's idle time instead of inside its next batch.
+// The main set stays on the submit path unless MACBOX_METAL_RES_EAGER_MAIN=1
+// (or PREWARM_HEAP); then the helper commits it only within
+// MACBOX_METAL_RES_EAGER_MAIN_WINDOW_US (8000) after a present. Either way a
+// present can wait behind one helper commit.
+// MACBOX_METAL_RES_PREWARM_HEAP=1 (with EAGER; implies EAGER_MAIN): when the
+// buffer heaps have less than two sections' room left, the helper makes the
+// next 256 MiB heap ahead and commits it after a present, so a later
+// make_buffer finds room and the main set does not grow (30-90 ms commits)
+// inside a batch.
+static int res_defer, res_eager, res_prewarm, res_eager_main;
+struct res_op { void *obj; int churn, add; u64 bytes; };
+static struct res_op *res_ops;
+static size_t res_ops_n, res_ops_cap;
+static os_unfair_lock res_ops_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic size_t res_ops_pending;
+// Removed allocations whose queue reference may be the last: released by
+// `res_grave_flush` after the locks are let go, not inside a commit.
+// Flushed after submit, present and the helper let go of their locks, and
+// at the end of the release entry (no bridge lock held there).
+static void **res_grave;
+static size_t res_grave_n, res_grave_cap;
+static _Atomic size_t res_grave_count;
+static _Atomic u64 res_deferred_total;
+static _Atomic u64 res_eager_n, res_eager_ns, res_eager_max, res_eager_skipped, res_prewarmed;
+// Always on: per set (0 main, 1 churn) the changes applied since
+// its last commit (counts and `allocatedSize` bytes), and per commit a
+// record: path, set, adds, removes, their bytes, the commit's ns. All under
+// `residency_lock`; `present` hands them out (`res_hand_out_locked`).
+static u64 now_ns(void);
+struct res_pend { u64 adds, add_bytes, rems, rem_bytes; };
+static struct res_pend res_pend[2];
+#define RES_REC_OUT 16
+static u64 res_rec[RES_REC_OUT][6];
+static u64 res_rec_n;
+// Per path since start: commits, adds, removes, add bytes, remove bytes, ns,
+// removal-only commits, removals carried by commits with additions, ns of
+// the removal-only commits.
+#define RES_TOT 9
+static u64 res_tot[RP_PATHS][RES_TOT];
+// the sets' queued removals (retained objects, oldest first).
+struct res_queue {
+    void **obj;
+    u64 *bytes;
+    size_t head, n, cap;
+};
+static struct res_queue res_queue[2];
+// Queues the removal of `allocation` from set `set` (under the lock); 0 if
+// the queue could not grow (the caller then removes it at once, as before).
+static int res_queue_push_locked(int set, id<MTLAllocation> allocation, u64 bytes)
+{
+    struct res_queue *q = &res_queue[set];
+    if (q->head && q->head * 2 >= q->n) {
+        memmove(q->obj, q->obj + q->head, (q->n - q->head) * sizeof(*q->obj));
+        memmove(q->bytes, q->bytes + q->head, (q->n - q->head) * sizeof(*q->bytes));
+        q->n -= q->head;
+        q->head = 0;
+    }
+    if (q->n == q->cap) {
+        size_t cap = q->cap ? q->cap * 2 : 1024;
+        void **obj = realloc(q->obj, cap * sizeof(*obj));
+        if (!obj) return 0;
+        q->obj = obj;
+        u64 *bytes_ = realloc(q->bytes, cap * sizeof(*bytes_));
+        if (!bytes_) return 0;
+        q->bytes = bytes_;
+        q->cap = cap;
+    }
+    q->obj[q->n] = (__bridge_retained void *)allocation;
+    q->bytes[q->n] = bytes;
+    q->n++;
+    res_sets[set].queued++;
+    res_sets[set].queued_bytes += bytes;
+    return 1;
+}
+static void res_count_locked(int churn, int add, u64 bytes);
+// `res_ops_cb.apply`: removes the `n` oldest queued allocations from `set`.
+// Our queue's reference is let go at once: the set keeps the allocation
+// alive until the commit that applies the removal (checked:
+// tools/macos/tests/res-set-retains.sh).
+static void res_queue_apply(void *ctx, int set, unsigned long long n)
+{
+    (void)ctx;
+    struct res_queue *q = &res_queue[set];
+    for (unsigned long long i = 0; i < n && q->head < q->n; i++) {
+        id<MTLAllocation> allocation = (__bridge_transfer id<MTLAllocation>)q->obj[q->head];
+        u64 bytes = q->bytes[q->head++];
+        if (set) [residency_churn removeAllocation:allocation];
+        else [residency removeAllocation:allocation];
+        res_count_locked(set, 0, bytes);
+        res_sets[set].queued_bytes -= bytes;
+    }
+}
+static void res_note_commit_locked(int set, int path, u64 ns);
+// `res_ops_cb.commit`: the set's commit, timed for the records and the call timers.
+static void res_set_commit(void *ctx, int set, int path)
+{
+    (void)ctx;
+    u64 bt = bt_begin();
+    u64 t0 = now_ns();
+    if (set) [residency_churn commit];
+    else [residency commit];
+    res_note_commit_locked(set, path, now_ns() - t0);
+    bt_end(set ? BT_RES_COMMIT_WRAPS : BT_RES_COMMIT_MAIN, bt);
+}
+static const struct res_ops_cb res_ops_real = { NULL, res_queue_apply, res_set_commit };
+static void res_count_locked(int churn, int add, u64 bytes)
+{
+    struct res_pend *p = &res_pend[churn ? 1 : 0];
+    if (add) {
+        p->adds++;
+        p->add_bytes += bytes;
+    } else {
+        p->rems++;
+        p->rem_bytes += bytes;
+    }
+}
+// Notes a commit of `set` on `path` that took `ns` (under the lock).
+static void res_note_commit_locked(int set, int path, u64 ns)
+{
+    struct res_pend *p = &res_pend[set];
+    u64 *t = res_tot[path];
+    t[0]++;
+    t[1] += p->adds;
+    t[2] += p->rems;
+    t[3] += p->add_bytes;
+    t[4] += p->rem_bytes;
+    t[5] += ns;
+    if (!p->adds) {
+        t[6]++;
+        t[8] += ns;
+    } else {
+        t[7] += p->rems;
+    }
+    if (res_rec_n < RES_REC_OUT) {
+        u64 *r = res_rec[res_rec_n];
+        r[0] = (u64)path | (u64)set << 8;
+        r[1] = p->adds;
+        r[2] = p->rems;
+        r[3] = p->add_bytes;
+        r[4] = p->rem_bytes;
+        r[5] = ns;
+    }
+    res_rec_n++;
+    *p = (struct res_pend){ 0 };
+}
+static void res_apply_locked(id<MTLAllocation> allocation, int churn, int add, u64 bytes)
+{
+    // MACBOX_RES_REMOVE_LAZY: a removal waits in its set's queue (res_commit_sets applies it).
+    if (!add && res_lazy.on && res_queue_push_locked(churn ? 1 : 0, allocation, bytes)) return;
+    res_count_locked(churn, add, bytes);
+    if (add) {
+        if (churn) {
+            [residency_churn addAllocation:allocation];
+            churn_added = 1;
+        } else {
+            [residency addAllocation:allocation];
+            residency_added = 1;
+        }
+    } else if (churn) {
+        [residency_churn removeAllocation:allocation];
+        churn_removed++;
+    } else {
+        [residency removeAllocation:allocation];
+        residency_removed++;
+    }
+}
+// Applies the queued changes, oldest first (under `residency_lock`).
+static void res_drain_locked(void)
+{
+    if (!res_defer || !atomic_load_explicit(&res_ops_pending, memory_order_acquire)) return;
+    os_unfair_lock_lock(&res_ops_lock);
+    struct res_op *ops = res_ops;
+    size_t n = res_ops_n;
+    res_ops = NULL;
+    res_ops_n = res_ops_cap = 0;
+    atomic_store_explicit(&res_ops_pending, 0, memory_order_release);
+    os_unfair_lock_unlock(&res_ops_lock);
+    size_t keep = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (ops[i].add) {
+            id<MTLAllocation> allocation = (__bridge_transfer id<MTLAllocation>)ops[i].obj;
+            res_apply_locked(allocation, ops[i].churn, 1, ops[i].bytes);
+        } else {
+            res_apply_locked((__bridge id<MTLAllocation>)ops[i].obj, ops[i].churn, 0, ops[i].bytes);
+            ops[keep++].obj = ops[i].obj;
+        }
+    }
+    if (keep) {
+        os_unfair_lock_lock(&res_ops_lock);
+        if (res_grave_n + keep > res_grave_cap) {
+            size_t cap = res_grave_cap ? res_grave_cap : 256;
+            while (cap < res_grave_n + keep) cap *= 2;
+            void **grown = realloc(res_grave, cap * sizeof(*grown));
+            if (grown) {
+                res_grave = grown;
+                res_grave_cap = cap;
+            }
+        }
+        if (res_grave_n + keep <= res_grave_cap) {
+            for (size_t i = 0; i < keep; i++) res_grave[res_grave_n++] = ops[i].obj;
+            atomic_store_explicit(&res_grave_count, res_grave_n, memory_order_relaxed);
+            keep = 0;
+        }
+        os_unfair_lock_unlock(&res_ops_lock);
+        // No room to defer: release here, as before.
+        for (size_t i = 0; i < keep; i++) (void)(__bridge_transfer id)ops[i].obj;
+    }
+    free(ops);
+}
+// Releases the drained removals (called with no bridge lock held).
+static void res_grave_flush(void)
+{
+    if (!res_defer || !atomic_load_explicit(&res_grave_count, memory_order_relaxed)) return;
+    os_unfair_lock_lock(&res_ops_lock);
+    void **grave = res_grave;
+    size_t n = res_grave_n;
+    res_grave = NULL;
+    res_grave_n = res_grave_cap = 0;
+    atomic_store_explicit(&res_grave_count, 0, memory_order_relaxed);
+    os_unfair_lock_unlock(&res_ops_lock);
+    for (size_t i = 0; i < n; i++) (void)(__bridge_transfer id)grave[i];
+    free(grave);
+}
+// Queues a change (the queue holds a reference until it is applied); 0 if
+// the queue could not grow (the caller then waits for the lock).
+static int res_enqueue(id<MTLAllocation> allocation, int churn, int add, u64 bytes)
+{
+    os_unfair_lock_lock(&res_ops_lock);
+    if (res_ops_n == res_ops_cap) {
+        size_t cap = res_ops_cap ? res_ops_cap * 2 : 1024;
+        struct res_op *grown = realloc(res_ops, cap * sizeof(*grown));
+        if (!grown) {
+            os_unfair_lock_unlock(&res_ops_lock);
+            return 0;
+        }
+        res_ops = grown;
+        res_ops_cap = cap;
+    }
+    res_ops[res_ops_n++] = (struct res_op){ (__bridge_retained void *)allocation, churn, add, bytes };
+    atomic_fetch_add_explicit(&res_ops_pending, 1, memory_order_release);
+    os_unfair_lock_unlock(&res_ops_lock);
+    atomic_fetch_add_explicit(&res_deferred_total, 1, memory_order_relaxed);
+    return 1;
+}
+// DEFER's add or remove: at once if the lock is free, else queued.
+static void res_change_deferred(id<MTLAllocation> allocation, int churn, int add, u64 bytes)
+{
+    if (os_unfair_lock_trylock(&residency_lock)) {
+        res_drain_locked();
+        res_apply_locked(allocation, churn, add, bytes);
+        os_unfair_lock_unlock(&residency_lock);
+    } else if (!res_enqueue(allocation, churn, add, bytes)) {
+        os_unfair_lock_lock(&residency_lock);
+        res_drain_locked();
+        res_apply_locked(allocation, churn, add, bytes);
+        os_unfair_lock_unlock(&residency_lock);
+    }
+    // Callers may hold buf_heap_lock, tex_heap_lock or submit_lock: drained
+    // removals are released later (res_grave_flush), not here.
+}
+static void res_eager_wake(int force);
+// Commits each set with additions, or with at least `removed_min` (> 0)
+// removals; `path` (RP_*) names the caller for the records.
+static int commit_residency_locked(u64 removed_min, int path)
+{
+    res_drain_locked();
+    // Everything held back: queued and applied removals, and the caller's share.
+    u64 held = res_held_other + res_pend[0].rem_bytes + res_pend[1].rem_bytes + res_sets[0].queued_bytes
+        + res_sets[1].queued_bytes;
+    return res_commit_sets(&res_lazy, res_sets, removed_min, path, res_frame_ns, held, &res_ops_real);
+}
+static void leave_residency(id<MTLAllocation> allocation)
+{
+    u64 bt = bt_begin();
+    u64 bytes = (u64)allocation.allocatedSize;
+    if (res_defer) {
+        res_change_deferred(allocation, objc_getAssociatedObject(allocation, &churn_key) != nil, 0, bytes);
+        bt_end(BT_RES_REMOVE, bt);
+        return;
+    }
+    os_unfair_lock_lock(&residency_lock);
+    if (res_lazy.on && res_queue_push_locked(objc_getAssociatedObject(allocation, &churn_key) != nil, allocation, bytes)) {
+        os_unfair_lock_unlock(&residency_lock);
+        bt_end(BT_RES_REMOVE, bt);
+        return;
+    }
+    res_count_locked(objc_getAssociatedObject(allocation, &churn_key) != nil, 0, bytes);
+    if (objc_getAssociatedObject(allocation, &churn_key)) {
+        [residency_churn removeAllocation:allocation];
+        churn_removed++;
+    } else {
+        [residency removeAllocation:allocation];
+        residency_removed++;
+    }
+    os_unfair_lock_unlock(&residency_lock);
+    bt_end(BT_RES_REMOVE, bt);
+}
 static NSString *const WRAP_LABEL = @"wrap";
 static NSMutableArray<id<MTLHeap>> *tex_heaps;
 static NSMutableArray<id<MTLHeap>> *rt_heaps;
@@ -97,6 +641,17 @@ static _Atomic u64 res_rh_cnt, res_rh_bytes;
 static _Atomic u64 res_bh_cnt, res_bh_bytes;
 static _Atomic u64 res_stex_cnt, res_stex_bytes;
 static _Atomic u64 res_sbuf_cnt, res_sbuf_bytes;
+// Memory account (gdk-gpu diag_acct.rs): the objects this library handed out and
+// released, by kind (relaxed adds; only acct_read reads them): render and
+// compute pipelines, depth-stencil and sampler states, standalone and heap
+// textures, views (texture views and textures over buffers), standalone and
+// heap buffers, wraps of title memory, anything else.
+enum { AK_RPIPE, AK_CPIPE, AK_DEPTH, AK_SAMPLER, AK_TEX, AK_HTEX, AK_VIEW, AK_BUF, AK_HBUF, AK_WRAP, AK_OTHER, AK_N };
+static _Atomic u64 acct_made[AK_N], acct_gone[AK_N];
+// The shader path: MTLLibrary objects made (from the converter and from the
+// disk IR cache) and their metallib bytes, converter runs and their DXIL
+// bytes in, archive registrations queued, MetalFX scalers/interpolators made.
+static _Atomic u64 acct_lib_n, acct_lib_bytes, acct_conv_n, acct_conv_bytes, acct_arch_adds, acct_mfx_made;
 // Metal IR (converted MTLLibrary + reflection) and sharded MTLBinaryArchive cache.
 // `read_archives` is loaded once at init and never mutated, so all pipeline worker
 // threads look up cached binaries lock-free in parallel. Cache misses compile and
@@ -284,7 +839,10 @@ static void save_archive_kind_on_queue(int kind)
     }
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
-    if (![write_archive[kind] serializeToURL:tmp_url error:&err]) {
+    u64 bt = bt_begin();
+    BOOL saved = [write_archive[kind] serializeToURL:tmp_url error:&err];
+    bt_end(BT_ARCHIVE_SAVE, bt);
+    if (!saved) {
         archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
         unlink(tmp.UTF8String);
         if (is_transient_compiler_error(err)) {
@@ -354,6 +912,7 @@ static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, N
         atomic_fetch_sub(&archive_pending, 1);
         return;
     }
+    atomic_fetch_add_explicit(&acct_arch_adds, 1, memory_order_relaxed);
     dispatch_async(archive_save_queue, ^{
         @autoreleasepool {
             ensure_write_archive_on_queue(kind);
@@ -571,8 +1130,9 @@ static void stats_maybe_report_locked(void)
     if (dt_ns < 5000000000ull || !gstats.frames) return;
     double f = (double)gstats.frames;
     os_unfair_lock_lock(&residency_lock);
-    u64 res_allocs = residency ? residency.allocationCount : 0;
-    u64 res_bytes = residency ? residency.allocatedSize : 0;
+    res_drain_locked();
+    u64 res_allocs = residency.allocationCount + residency_churn.allocationCount;
+    u64 res_bytes = residency.allocatedSize + residency_churn.allocatedSize;
     os_unfair_lock_unlock(&residency_lock);
     u64 th_used = 0, rh_used = 0;
     os_unfair_lock_lock(&tex_heap_lock);
@@ -585,6 +1145,14 @@ static void stats_maybe_report_locked(void)
     u64 gap_n02 = atomic_exchange(&gstats_gpu_gap_n02, 0);
     u64 gap_n2 = atomic_exchange(&gstats_gpu_gap_n2, 0);
     u64 gap_max = atomic_exchange(&gstats_gpu_gap_max_ns, 0);
+    bt_report(dt_ns * 1e-9);
+    if (res_defer) {
+        u64 en = atomic_exchange(&res_eager_n, 0), ens = atomic_exchange(&res_eager_ns, 0);
+        u64 emx = atomic_exchange(&res_eager_max, 0), esk = atomic_exchange(&res_eager_skipped, 0);
+        fprintf(stderr, "macbox_metal: residency/5s: deferred=%llu eager=%llu/%.2f/%.2f eager_main=%d eager_gave_up=%llu prewarmed_heaps=%llu\n",
+                atomic_exchange(&res_deferred_total, 0), en, ens * 1e-6, emx * 1e-6, res_eager_main, esk,
+                atomic_exchange(&res_prewarmed, 0));
+    }
     fprintf(stderr,
             "macbox_metal: stats/frame (n=%llu %.1fs): cbs=%.1f enc(c=%.1f r=%.1f b=%.1f) "
             "disp=%.1f draw=%.1f mesh=%.1f ind(c=%.1f/%.1f/u1=%.1f r=%.1f/%.1f) "
@@ -704,6 +1272,12 @@ static void stats_maybe_report_locked(void)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
 static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+// Memory account: hand_out counting the object's kind (AK_*).
+static u64 hand_out_k(id object, int kind)
+{
+    atomic_fetch_add_explicit(&acct_made[kind], 1, memory_order_relaxed);
+    return hand_out(object);
+}
 
 static u64 host_mem_bytes, host_wire_limit_bytes;
 static _Atomic u64 wrap_refused_total;
@@ -754,7 +1328,8 @@ static void os_health_init(void)
 static void say_memory(const char *when)
 {
     os_unfair_lock_lock(&residency_lock);
-    u64 resident = residency.allocatedSize, count = residency.allocationCount;
+    u64 resident = residency.allocatedSize + residency_churn.allocatedSize;
+    u64 count = residency.allocationCount + residency_churn.allocationCount;
     os_unfair_lock_unlock(&residency_lock);
     u64 refused = atomic_load(&wrap_refused_total);
     fprintf(stderr,
@@ -762,15 +1337,39 @@ static void say_memory(const char *when)
             " (wire_limit %.1f GiB); residency set %.1f GiB in %llu allocations; refused_wraps=%llu\n",
             when, device.currentAllocatedSize / 1073741824.0, device.recommendedMaxWorkingSetSize / 1073741824.0,
             host_wire_limit_bytes / 1073741824.0, resident / 1073741824.0, count, refused);
+    // DEFER: changes still queued (not in the counts above; may run on
+    // Metal's completion thread, so no drain here).
+    if (res_defer)
+        fprintf(stderr, "macbox_metal: memory at %s: residency changes queued %zu\n", when,
+                (size_t)atomic_load(&res_ops_pending));
 }
 
-static void make_resident(id<MTLAllocation> allocation)
+static void make_resident_in(id<MTLAllocation> allocation, int churn)
 {
+    u64 bt = bt_begin();
+    u64 bytes = (u64)allocation.allocatedSize;
+    if (res_defer) {
+        // Marked before the change can be queued: a later remove picks the set by it.
+        if (churn) objc_setAssociatedObject(allocation, &churn_key, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        res_change_deferred(allocation, churn, 1, bytes);
+        bt_end(BT_RES_ADD, bt);
+        if (res_eager) res_eager_wake(0);
+        return;
+    }
     os_unfair_lock_lock(&residency_lock);
-    [residency addAllocation:allocation];
-    residency_added = 1;
+    res_count_locked(churn, 1, bytes);
+    if (churn) {
+        [residency_churn addAllocation:allocation];
+        objc_setAssociatedObject(allocation, &churn_key, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        churn_added = 1;
+    } else {
+        [residency addAllocation:allocation];
+        residency_added = 1;
+    }
     os_unfair_lock_unlock(&residency_lock);
+    bt_end(BT_RES_ADD, bt);
 }
+static void make_resident(id<MTLAllocation> allocation) { make_resident_in(allocation, 0); }
 
 // Per-CB useResidencySet: avoids queue-attached kernel re-wiring slow modes
 // (MACBOX_METAL_PER_CB_RESIDENCY=0 restores queue-attached mode).
@@ -779,7 +1378,233 @@ static inline void attach_residency(id<MTLCommandBuffer> cb)
 {
     if (per_cb_residency && residency && cb) {
         [cb useResidencySet:residency];
+        [cb useResidencySet:residency_churn];
     }
+}
+
+// EAGER's helper (see `res_defer`). `submit_released_ns`: when a submit or
+// present last let go of `submit_lock` (written only with EAGER on).
+static _Atomic u64 submit_released_ns, present_released_ns;
+static _Atomic int res_dirty, res_prewarm_needed;
+static pthread_mutex_t res_wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t res_wake_cv = PTHREAD_COND_INITIALIZER;
+static u64 res_eager_debounce_us = 2000, res_eager_quiet_ns = 2000000, res_eager_main_window_ns = 8000000;
+static inline void note_submit_release(void)
+{
+    if (res_eager) atomic_store_explicit(&submit_released_ns, now_ns(), memory_order_release);
+}
+static inline void note_present_release(void)
+{
+    if (res_eager) {
+        u64 now = now_ns();
+        atomic_store_explicit(&present_released_ns, now, memory_order_relaxed);
+        atomic_store_explicit(&submit_released_ns, now, memory_order_release);
+    }
+}
+static void res_eager_wake(int force)
+{
+    if (atomic_exchange(&res_dirty, 1) == 0 || force) {
+        pthread_mutex_lock(&res_wake_mu);
+        pthread_cond_signal(&res_wake_cv);
+        pthread_mutex_unlock(&res_wake_mu);
+    }
+}
+// The helper's commit (under `submit_lock` and `residency_lock`): the wraps
+// set's additions always; the main set's (new 256 MiB heaps, 30-90 ms) only
+// when `with_main`. Timed as res_commit_eager_* and counted in the stats'
+// res_commit like the submit path's. Returns the commits made.
+static int commit_residency_eager_locked(int with_main)
+{
+    int n = 0;
+    res_drain_locked();
+    u64 t0 = now_ns();
+    if (with_main && residency_added) {
+        u64 bt = bt_begin();
+        u64 t1 = now_ns();
+        [residency commit];
+        res_note_commit_locked(0, RP_HELPER, now_ns() - t1);
+        bt_end(BT_RES_COMMIT_EAGER_MAIN, bt);
+        residency_added = 0;
+        residency_removed = 0;
+        n++;
+    }
+    if (churn_added) {
+        u64 bt = bt_begin();
+        u64 t1 = now_ns();
+        [residency_churn commit];
+        res_note_commit_locked(1, RP_HELPER, now_ns() - t1);
+        bt_end(BT_RES_COMMIT_EAGER_WRAPS, bt);
+        churn_added = 0;
+        churn_removed = 0;
+        n++;
+    }
+    if (n) {
+        u64 d = now_ns() - t0;
+        atomic_fetch_add_explicit(&res_eager_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&res_eager_ns, d, memory_order_relaxed);
+        bt_max(&res_eager_max, d);
+        if (stats_enabled()) {
+            // gstats is the submit path's; the helper holds submit_lock here.
+            gstats.res_commits++;
+            gstats.res_commit_ns += d;
+        }
+    }
+    return n;
+}
+static void buf_heap_prewarm(void);
+// What the helper could commit now (drains the queue first): the wraps
+// set's additions, and in `*main` the main set's.
+static int res_pending(int *main)
+{
+    os_unfair_lock_lock(&residency_lock);
+    res_drain_locked();
+    int churn = churn_added;
+    *main = residency_added;
+    os_unfair_lock_unlock(&residency_lock);
+    res_grave_flush();
+    return churn;
+}
+// Sleeps on the wake condition for up to `us`.
+static void res_eager_nap(u64 us)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    u64 ns = (u64)tv.tv_usec * 1000ull + us * 1000ull;
+    struct timespec ts = { tv.tv_sec + (time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull) };
+    pthread_mutex_lock(&res_wake_mu);
+    pthread_cond_timedwait(&res_wake_cv, &res_wake_mu, &ts);
+    pthread_mutex_unlock(&res_wake_mu);
+}
+static void *res_eager_main_loop(void *unused)
+{
+    (void)unused;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    pthread_setname_np("macbox_metal residency");
+    for (;;) {
+        pthread_mutex_lock(&res_wake_mu);
+        while (!atomic_load(&res_dirty) && !atomic_load(&res_prewarm_needed))
+            pthread_cond_wait(&res_wake_cv, &res_wake_mu);
+        pthread_mutex_unlock(&res_wake_mu);
+        // Let a burst of adds settle into one commit.
+        usleep((useconds_t)res_eager_debounce_us);
+        // Up to ~100 ms of 1 ms tries for the submit lock; a submit worker
+        // busy all along commits the additions itself, before its command
+        // buffer. Main-set additions wait for the window after a present
+        // (up to 500 ms without one, then they are left to the submit path).
+        int tries = 0, waited_present = 0;
+        for (;;) {
+            if (res_prewarm && atomic_exchange(&res_prewarm_needed, 0)) {
+                @autoreleasepool { buf_heap_prewarm(); }
+            }
+            // New additions from here on wake the helper again.
+            atomic_store(&res_dirty, 0);
+            int main_p = 0;
+            int churn_p = res_pending(&main_p);
+            main_p = main_p && res_eager_main;
+            // Loads before the clock: a release stored in between makes the
+            // difference negative (busy), never a huge unsigned value.
+            int64_t rel = (int64_t)atomic_load_explicit(&submit_released_ns, memory_order_acquire);
+            int64_t prel = (int64_t)atomic_load_explicit(&present_released_ns, memory_order_relaxed);
+            int64_t now = (int64_t)now_ns();
+            // The main set's commit only just after a present, so it has a
+            // frame before the next one (a present never committed residency
+            // before its command buffer).
+            int in_window = prel && now - prel >= 0 && now - prel < (int64_t)res_eager_main_window_ns;
+            if (!churn_p && !(main_p && in_window)) {
+                if (!main_p || waited_present)
+                    break;
+                // Only main-set additions: wait without any lock for the next
+                // present, new wraps additions or a prewarm request.
+                int woke = 0;
+                for (int w = 0; w < 500 && !woke; w++) {
+                    res_eager_nap(1000);
+                    woke = (int64_t)atomic_load_explicit(&present_released_ns, memory_order_relaxed) != prel
+                        || atomic_load(&res_dirty) || atomic_load(&res_prewarm_needed);
+                }
+                // 500 ms without a present: leave them to the submit path.
+                waited_present = !woke;
+                tries = 0;
+                continue;
+            }
+            if (now - rel >= (int64_t)res_eager_quiet_ns && pthread_mutex_trylock(&submit_lock) == 0) {
+                @autoreleasepool {
+                    os_unfair_lock_lock(&residency_lock);
+                    commit_residency_eager_locked(main_p && in_window);
+                    os_unfair_lock_unlock(&residency_lock);
+                }
+                note_submit_release();
+                pthread_mutex_unlock(&submit_lock);
+                res_grave_flush();
+                tries = 0;
+                continue;  // main-set additions left: wait for a present above
+            }
+            if (++tries >= 100) {
+                atomic_fetch_add_explicit(&res_eager_skipped, 1, memory_order_relaxed);
+                break;
+            }
+            res_eager_nap(1000);
+        }
+    }
+    return NULL;
+}
+// A switch value in [lo, hi], else `def` with a warning.
+static u64 env_u64(const char *name, u64 def, u64 lo, u64 hi)
+{
+    const char *v = getenv(name);
+    if (!v || !*v) return def;
+    char *end = NULL;
+    unsigned long long x = strtoull(v, &end, 10);
+    if (!end || *end || x < lo || x > hi) {
+        fprintf(stderr, "macbox_metal: %s=%s ignored (want %llu..%llu), using %llu\n", name, v, lo, hi, def);
+        return def;
+    }
+    return (u64)x;
+}
+static void res_variants_init(void)
+{
+    const char *v = getenv("MACBOX_METAL_RES_DEFER");
+    res_defer = v && strcmp(v, "1") == 0;
+    v = getenv("MACBOX_METAL_RES_EAGER");
+    res_eager = v && strcmp(v, "1") == 0;
+    v = getenv("MACBOX_METAL_RES_PREWARM_HEAP");
+    res_prewarm = res_eager && v && strcmp(v, "1") == 0;
+    if (res_eager) {
+        res_defer = 1;
+        v = getenv("MACBOX_METAL_RES_EAGER_MAIN");
+        // PREWARM_HEAP's heaps are main-set additions: committed by the helper.
+        res_eager_main = res_prewarm || (v && strcmp(v, "1") == 0);
+        res_eager_debounce_us = env_u64("MACBOX_METAL_RES_EAGER_US", res_eager_debounce_us, 0, 100000);
+        res_eager_quiet_ns = env_u64("MACBOX_METAL_RES_EAGER_QUIET_US", res_eager_quiet_ns / 1000, 200, 100000) * 1000ull;
+        res_eager_main_window_ns = env_u64("MACBOX_METAL_RES_EAGER_MAIN_WINDOW_US", res_eager_main_window_ns / 1000, 500, 100000) * 1000ull;
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        // It holds submit_lock while it commits: no lower priority than the submit worker.
+        pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        if (pthread_create(&th, &attr, res_eager_main_loop, NULL) != 0) {
+            res_eager = 0;
+            res_eager_main = 0;
+            res_prewarm = 0;
+        }
+        pthread_attr_destroy(&attr);
+    }
+    v = getenv("MACBOX_RES_REMOVE_LAZY");
+    res_lazy.on = v && strcmp(v, "1") == 0;
+    if (res_lazy.on) {
+        res_lazy.slice = env_u64("MACBOX_RES_REMOVE_SLICE", res_lazy.slice, 1, 1000000);
+        res_lazy.long_ns = env_u64("MACBOX_RES_REMOVE_LONG_MS", res_lazy.long_ns / 1000000, 1, 10000) * 1000000ull;
+        res_lazy.limit = env_u64("MACBOX_HELD_LIMIT_MIB", res_lazy.limit >> 20, 1, 65536) << 20;
+        fprintf(stderr, "macbox_metal: MACBOX_RES_REMOVE_LAZY=1: removals queued, committed %llu at a time with additions or "
+                "on presents of frames under %llu ms; all at once past %llu MiB held (MACBOX_HELD_LIMIT_MIB)\n",
+                res_lazy.slice, res_lazy.long_ns / 1000000, res_lazy.limit >> 20);
+    }
+    if (res_defer || res_eager || res_prewarm)
+        fprintf(stderr, "macbox_metal: residency variants: defer=%d eager=%d (debounce %llu us, quiet %llu us, main %d within %llu us of a present) prewarm_heap=%d\n",
+                res_defer, res_eager, res_eager_debounce_us, res_eager_quiet_ns / 1000, res_eager_main,
+                res_eager_main_window_ns / 1000, res_prewarm);
 }
 
 static void mfx_fg_init(void);
@@ -809,17 +1634,22 @@ static NTSTATUS init(void *p)
             const char *pcbr = getenv("MACBOX_METAL_PER_CB_RESIDENCY");
             if (pcbr && pcbr[0] == '0' && pcbr[1] == '\0') per_cb_residency = 0;
             residency = [device newResidencySetWithDescriptor:rd error:&e];
-            if (residency) {
+            rd.label = @"macbox wraps";
+            residency_churn = [device newResidencySetWithDescriptor:rd error:&e];
+            if (residency && residency_churn) {
                 [residency requestResidency];
+                [residency_churn requestResidency];
                 if (!per_cb_residency) {
                     [queue addResidencySet:residency];
+                    [queue addResidencySet:residency_churn];
                 }
             }
+            res_variants_init();
             init_cache(a->cache);
             os_health_init();
             mfx_fg_init();
         }
-        if (!device || !queue || !event || !fence || !residency) {
+        if (!device || !queue || !event || !fence || !residency || !residency_churn) {
             SAY(a->err, "no Metal device, queue, event or residency set");
             return 0;
         }
@@ -1475,10 +2305,7 @@ static id<MTLTexture> mfx_ensure_private_tex(
     }
     if (*slot) {
         if (cb_retain) [cb_retain addObject:*slot];
-        os_unfair_lock_lock(&residency_lock);
-        [residency removeAllocation:*slot];
-        residency_removed++;
-        os_unfair_lock_unlock(&residency_lock);
+        leave_residency(*slot);
         *slot = nil;
     }
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt
@@ -1488,7 +2315,9 @@ static id<MTLTexture> mfx_ensure_private_tex(
     td.storageMode = MTLStorageModePrivate;
     td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     td.usage = usage;
+    u64 bt_1533 = bt_begin();
     id<MTLTexture> t = [device newTextureWithDescriptor:td];
+    bt_end(BT_NEW_TEXTURE, bt_1533);
     if (!t) return nil;
     make_resident(t);
     *slot = t;
@@ -1533,6 +2362,7 @@ static id<MTLFXFrameInterpolator> mfx_get_frame_interpolator(
     d.outputWidth = out_w;
     d.outputHeight = out_h;
     id<MTLFXFrameInterpolator> fg = [d newFrameInterpolatorWithDevice:device];
+    if (fg) atomic_fetch_add_explicit(&acct_mfx_made, 1, memory_order_relaxed);
     struct mfx_fg_entry *slot = &mfx_fg_cache[victim];
     slot->used = 1;
     slot->failed = (fg == nil) ? 1 : 0;
@@ -1597,7 +2427,77 @@ static void present_fit_rect(
 // present is committed behind everything submitted before it. `cpu_ns` is
 // the time in this call, `waited_ns` the part of it spent waiting for a
 // drawable. Every `refit` frames the drawable size follows the window.
-struct present_args { u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns, hud, cap_hz, wait_ms, sharpness, lift, original; };
+// `calls`: per call kind (BT_*), count, total ns and longest ns since the
+// last present; `slow`: up to BT_SLOW_OUT calls of 1 ms or more since then
+// (kind, end ns, length ns, Darwin thread id; `slow_n` of them, `slow_lost`
+// more not handed out); `now_ns`: this library's clock at the hand-out.
+struct present_args {
+    u64 frame, refit, texture, overlay, ok, width, height, cpu_ns, waited_ns;
+    u64 hud, cap_hz, wait_ms, sharpness, lift, original;
+    u64 now_ns;
+    u64 calls[BT_COUNT][3];
+    u64 slow_n, slow_lost;
+    u64 slow[BT_SLOW_OUT][4];
+    // this call's parts (ns): submit-lock wait, nextDrawable, new
+    // command buffers, residency-lock waits, residency commits, MetalFX
+    // frame-generation encode, commits.
+    u64 ph[7];
+    // residency commits since the last hand-out (`res_rec`:
+    // how many, the first RES_REC_OUT of them), the per-path totals since
+    // start, and removals applied but not committed yet: count, bytes, then
+    // MACBOX_RES_REMOVE_LAZY's `res_lazy.stat`. res_ok: 1 once filled (the main path only).
+    u64 res_ok, res_n;
+    u64 res[RES_REC_OUT][6];
+    u64 res_tot[RP_PATHS][RES_TOT];
+    u64 lazy[6];
+    // In: the bytes the caller's protections hold back, which
+    // share MACBOX_HELD_LIMIT_MIB with the pending removals.
+    u64 held;
+};
+// Hands the residency records to the present (under `residency_lock`).
+static void res_hand_out_locked(struct present_args *a)
+{
+    a->res_ok = 1;
+    a->res_n = res_rec_n;
+    memcpy(a->res, res_rec, sizeof(a->res));
+    memcpy(a->res_tot, res_tot, sizeof(a->res_tot));
+    res_rec_n = 0;
+    a->lazy[0] = residency_removed + churn_removed + res_sets[0].queued + res_sets[1].queued;
+    a->lazy[1] = res_pend[0].rem_bytes + res_pend[1].rem_bytes + res_sets[0].queued_bytes + res_sets[1].queued_bytes;
+    for (int i = 0; i < 4; i++) a->lazy[2 + i] = res_lazy.stat[i];
+}
+static u64 bt_slow_read;
+// Fills `a`'s call timers (one caller at a time: the presenting thread).
+static void bt_hand_out(struct present_args *a)
+{
+    for (int k = 0; k < BT_COUNT; k++) {
+        a->calls[k][0] = atomic_exchange_explicit(&btimers[k].fn, 0, memory_order_relaxed);
+        a->calls[k][1] = atomic_exchange_explicit(&btimers[k].fns, 0, memory_order_relaxed);
+        a->calls[k][2] = atomic_exchange_explicit(&btimers[k].fmax, 0, memory_order_relaxed);
+    }
+    u64 head = atomic_load_explicit(&bt_slow_head, memory_order_acquire);
+    u64 from = bt_slow_read;
+    a->slow_n = a->slow_lost = 0;
+    if (head - from > BT_SLOW_RING) {
+        a->slow_lost += head - from - BT_SLOW_RING;
+        from = head - BT_SLOW_RING;
+    }
+    for (; from < head; from++) {
+        _Atomic u64 *e = bt_slow[from % BT_SLOW_RING];
+        if (atomic_load_explicit(&e[0], memory_order_acquire) != from + 1) {
+            // Not written yet: looked at next time.
+            break;
+        }
+        if (a->slow_n == BT_SLOW_OUT) {
+            a->slow_lost++;
+            continue;
+        }
+        for (int w = 0; w < 4; w++) a->slow[a->slow_n][w] = atomic_load_explicit(&e[1 + w], memory_order_relaxed);
+        a->slow_n++;
+    }
+    bt_slow_read = from;
+    a->now_ns = bt_on > 0 ? mach_absolute_time() * bt_base.numer / bt_base.denom : 0;
+}
 static NTSTATUS present(void *p)
 {
     struct present_args *a = p;
@@ -1608,15 +2508,22 @@ static NTSTATUS present(void *p)
     look_lift = a->lift;
     look_original = a->original;
     @autoreleasepool {
+        bt_hand_out(a);
         if (!layer) return 0;
+        u64 bt_pr = bt_begin();
+        for (int i = 0; i < 7; i++) a->ph[i] = 0;
         u64 start = now_ns();
         if (a->refit) fit_layer();
         u64 asked = now_ns();
         int want_fg = (mfx_fg_enabled && mfx_fg_ok && a->texture
                        && atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire));
+        u64 bt_1654 = bt_begin();
         id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
+        a->ph[1] += bt_end(BT_NEXT_DRAWABLE, bt_1654);
+        u64 bt_1655 = bt_begin();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
+        a->ph[1] += bt_end(BT_NEXT_DRAWABLE, bt_1655);
         a->waited_ns = now_ns() - asked;
         if (!drawable) {
             drawable_interp = nil;
@@ -1650,7 +2557,9 @@ static NTSTATUS present(void *p)
         // waits and updates as they are encoded, so a command buffer must
         // be committed in the order its fence waits were encoded, or one
         // waits for an update committed after it and the queue stalls.
+        u64 bt_pl = bt_begin();
         pthread_mutex_lock(&submit_lock);
+        a->ph[0] += bt_end(BT_PRESENT_LOCK, bt_pl);
         id<MTLTexture> present_src = src;
         int fg_seeded_this_frame = 0;
         int fg_paced_real = 0;
@@ -1704,12 +2613,12 @@ static NTSTATUS present(void *p)
                                 &fg_interp_out, &fg_out_w, &fg_out_h, &fg_out_fmt, &fg_out_usage,
                                 out_w, out_h, src.pixelFormat, out_u, fg_retain);
                             if (cur_c && out_c) {
+                                u64 bt_rl = bt_begin();
                                 os_unfair_lock_lock(&residency_lock);
-                                if (residency_added) {
-                                    [residency commit];
-                                    residency_added = 0;
-                                    residency_removed = 0;
-                                }
+                                a->ph[3] += bt_end(BT_RES_LOCK, bt_rl);
+                                u64 bt_rc = bt_begin();
+                                commit_residency_locked(0, RP_PRESENT_FG);
+                                a->ph[4] += bt_since(bt_rc);
                                 os_unfair_lock_unlock(&residency_lock);
 
                                 u64 now_fg = now_ns();
@@ -1735,7 +2644,9 @@ static NTSTATUS present(void *p)
                                 float mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx;
                                 float mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
 
+                                u64 bt_cn = bt_begin();
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
+                                a->ph[2] += bt_end(BT_CB_NEW, bt_cn);
                                 id<MTLBlitCommandEncoder> fg_blit = [cb_interp blitCommandEncoder];
                                 [fg_blit waitForFence:fence];
                                 if (rfence_armed) {
@@ -1771,7 +2682,9 @@ static NTSTATUS present(void *p)
                                 fg.shouldResetHistory = (fg_need_reset || fg_snap_reset) ? YES : NO;
                                 fg.depthReversed = fg_snap_depth_rev ? YES : NO;
                                 fg.fence = fence;
+                                u64 bt_1806 = bt_begin();
                                 [fg encodeToCommandBuffer:cb_interp];
+                                a->ph[5] += bt_end(BT_MFX_ENCODE, bt_1806);
                                 fg.colorTexture = nil;
                                 fg.prevColorTexture = nil;
                                 fg.depthTexture = nil;
@@ -1847,7 +2760,9 @@ static NTSTATUS present(void *p)
                                 }];
                                 [cb_interp presentDrawable:drawable_interp];
                                 attach_residency(cb_interp);
+                                u64 bt_1880 = bt_begin();
                                 [cb_interp commit];
+                                a->ph[6] += bt_end(BT_CB_COMMIT, bt_1880);
 
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and present the already-copied `cur_c` as the paced real frame.
@@ -1883,14 +2798,16 @@ static NTSTATUS present(void *p)
                 drawable_interp = nil;
             }
         }
+        u64 bt_cn2 = bt_begin();
         id<MTLCommandBuffer> commands = [queue commandBuffer];
+        a->ph[2] += bt_end(BT_CB_NEW, bt_cn2);
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
+            u64 bt_rl2 = bt_begin();
             os_unfair_lock_lock(&residency_lock);
-            if (residency_added) {
-                [residency commit];
-                residency_added = 0;
-                residency_removed = 0;
-            }
+            a->ph[3] += bt_end(BT_RES_LOCK, bt_rl2);
+            u64 bt_rc2 = bt_begin();
+            commit_residency_locked(0, RP_PRESENT_FG);
+            a->ph[4] += bt_since(bt_rc2);
             os_unfair_lock_unlock(&residency_lock);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             [sblit waitForFence:fence];
@@ -1960,25 +2877,38 @@ static NTSTATUS present(void *p)
             [commands presentDrawable:drawable];
         }
         attach_residency(commands);
+        u64 bt_1987 = bt_begin();
         [commands commit];
+        a->ph[6] += bt_end(BT_CB_COMMIT, bt_1987);
+        u64 bt_rl3 = bt_begin();
         os_unfair_lock_lock(&residency_lock);
-        if (residency_removed >= 64 || (residency_removed > 0 && (a->frame & 31) == 0)) {
+        a->ph[3] += bt_end(BT_RES_LOCK, bt_rl3);
+        {
             u64 r0 = stats_enabled() ? now_ns() : 0;
-            [residency commit];
-            residency_added = 0;
-            residency_removed = 0;
-            if (stats_enabled()) {
+            u64 bt_rc3 = bt_begin();
+            res_cur_frame = a->frame;
+            res_held_other = a->held;
+            // The frame so far (from the last present's commit to this one).
+            u64 tnow = now_ns();
+            res_frame_ns = res_last_present_ns ? tnow - res_last_present_ns : 0;
+            res_last_present_ns = tnow;
+            if (commit_residency_locked((a->frame & 31) == 0 ? 1 : 64, RP_PRESENT) && stats_enabled()) {
                 gstats.res_commits++;
                 gstats.res_commit_ns += now_ns() - r0;
             }
+            a->ph[4] += bt_since(bt_rc3);
+            res_hand_out_locked(a);
         }
         os_unfair_lock_unlock(&residency_lock);
         stats_maybe_report_locked();
+        note_present_release();
         pthread_mutex_unlock(&submit_lock);
+        res_grave_flush();
         a->width = target.width;
         a->height = target.height;
         a->cpu_ns = now_ns() - start;
         a->ok = 1;
+        bt_end(BT_PRESENT, bt_pr);
     }
     return 0;
 }
@@ -2037,15 +2967,19 @@ static NTSTATUS wrap(void *p)
         // Wine's write watch can set pages read-only again on another
         // thread between the lift and the wrap, and newBufferWithBytesNoCopy
         // then refuses the range; lift again and retry.
+        u64 bt = bt_begin();
         lift_readonly(a->va, a->len);
         id<MTLBuffer> b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                                 deallocator:nil];
+        bt_end(BT_WRAP, bt);
         for (int k = 1; !b && k <= WRAP_RETRIES; k++) {
+            u64 btr = bt_begin();
             int lifted = lift_readonly(a->va, a->len);
             b = [device newBufferWithBytesNoCopy:(void *)(uintptr_t)a->va length:a->len
                                          options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                      deallocator:nil];
+            bt_end(BT_WRAP_RETRY, btr);
             static _Atomic u64 retry_said;
             if (atomic_fetch_add(&retry_said, 1) < 16) {
                 fprintf(stderr, "macbox_metal: wrap retry %d of %d (%d read-only subregions lifted again): %s\n",
@@ -2062,10 +2996,10 @@ static NTSTATUS wrap(void *p)
             return 0;
         }
         b.label = WRAP_LABEL;
-        make_resident(b);
+        make_resident_in(b, 1);
         atomic_fetch_add(&res_wrap_cnt, 1);
         atomic_fetch_add(&res_wrap_bytes, (u64)b.allocatedSize);
-        a->handle = hand_out(b);
+        a->handle = hand_out_k(b, AK_WRAP);
         a->gpu = b.gpuAddress;
         a->ok = 1;
     }
@@ -2084,16 +3018,33 @@ static NTSTATUS release_handle(void *p)
         // Heap-backed resources stay resident via their owning MTLHeap, and
         // texture/buffer views stay resident via their parent; none of them
         // are added to or removed from the residency set individually.
-        int from_heap = [object conformsToProtocol:@protocol(MTLResource)] && [(id<MTLResource>)object heap] != nil;
-        int is_view = [object conformsToProtocol:@protocol(MTLTexture)]
+        // Memory account: each protocol is asked once (was: MTLTexture twice) and
+        // the answers also give the object's kind for acct_gone; objects that
+        // are not resources (pipelines, states) are asked further only here.
+        int is_res = [object conformsToProtocol:@protocol(MTLResource)];
+        int is_tex = is_res && [object conformsToProtocol:@protocol(MTLTexture)];
+        int from_heap = is_res && [(id<MTLResource>)object heap] != nil;
+        int is_view = is_tex
             && ([(id<MTLTexture>)object parentTexture] != nil || [(id<MTLTexture>)object buffer] != nil);
+        int is_buf = is_res && !is_tex && !from_heap && [object conformsToProtocol:@protocol(MTLBuffer)];
+        int kind = AK_OTHER;
+        if (is_view) kind = AK_VIEW;
+        else if (from_heap) kind = is_tex ? AK_HTEX : AK_HBUF;
+        else if (is_tex) kind = AK_TEX;
+        else if (is_buf) kind = [(id<MTLBuffer>)object label] == WRAP_LABEL ? AK_WRAP : AK_BUF;
+        else if (is_res) kind = AK_OTHER;
+        else if ([object conformsToProtocol:@protocol(MTLRenderPipelineState)]) kind = AK_RPIPE;
+        else if ([object conformsToProtocol:@protocol(MTLComputePipelineState)]) kind = AK_CPIPE;
+        else if ([object conformsToProtocol:@protocol(MTLDepthStencilState)]) kind = AK_DEPTH;
+        else if ([object conformsToProtocol:@protocol(MTLSamplerState)]) kind = AK_SAMPLER;
+        atomic_fetch_add_explicit(&acct_gone[kind], 1, memory_order_relaxed);
         if (!from_heap && !is_view && [object conformsToProtocol:@protocol(MTLAllocation)]) {
             u64 sz = (u64)[(id<MTLAllocation>)object allocatedSize];
-            if ([object conformsToProtocol:@protocol(MTLTexture)]) {
+            if (is_tex) {
                 atomic_fetch_sub(&res_stex_cnt, 1);
                 atomic_fetch_sub(&res_stex_bytes, sz);
-            } else if ([object conformsToProtocol:@protocol(MTLBuffer)]) {
-                if ([(id<MTLBuffer>)object label] == WRAP_LABEL) {
+            } else if (is_buf) {
+                if (kind == AK_WRAP) {
                     atomic_fetch_sub(&res_wrap_cnt, 1);
                     atomic_fetch_sub(&res_wrap_bytes, sz);
                 } else {
@@ -2101,10 +3052,7 @@ static NTSTATUS release_handle(void *p)
                     atomic_fetch_sub(&res_sbuf_bytes, sz);
                 }
             }
-            os_unfair_lock_lock(&residency_lock);
-            [residency removeAllocation:object];
-            residency_removed++;
-            os_unfair_lock_unlock(&residency_lock);
+            leave_residency(object);
         }
         object = nil;
         if (from_heap) {
@@ -2113,6 +3061,9 @@ static NTSTATUS release_handle(void *p)
                 prune_empty_tex_heaps();
         }
     }
+    // DEFER: no bridge lock is held here; this also bounds the drained
+    // removals' list between submits and presents.
+    res_grave_flush();
     return 0;
 }
 
@@ -2354,6 +3305,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
                 id<MTLLibrary> lib = [device newLibraryWithData:data error:&lib_err];
                 if (lib && e_str) {
                     library = lib;
+                    atomic_fetch_add_explicit(&acct_lib_n, 1, memory_order_relaxed);
+                    atomic_fetch_add_explicit(&acct_lib_bytes, h[3], memory_order_relaxed);
                     entry = e_str;
                     reflected = j_str;
                     os_unfair_lock_lock(&ir_cache_lock);
@@ -2368,6 +3321,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
     // 3. Cache miss: run Apple's DXIL-to-Metal-IR converter.
     if (!library) {
         if (!load_converter(err, errlen)) return nil;
+        atomic_fetch_add_explicit(&acct_conv_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acct_conv_bytes, len, memory_order_relaxed);
         IRCompiler *compiler = ir.CompilerCreate();
         configure(compiler);
         if (dual) {
@@ -2441,6 +3396,8 @@ static id<MTLFunction> convert_as(u64 dxil, u64 len, int mode, long *vertex_outp
             snprintf(err, errlen, "newLibraryWithData: %s", lib_err.localizedDescription.UTF8String ?: "?");
             return nil;
         }
+        atomic_fetch_add_explicit(&acct_lib_n, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&acct_lib_bytes, bytes.length, memory_order_relaxed);
         os_unfair_lock_lock(&ir_cache_lock);
         if (ir_cache_dir && ir_cache.count >= 512) [ir_cache removeAllObjects];
         ir_cache[key] = @[library, entry, reflected ?: @""];
@@ -2577,7 +3534,9 @@ static pthread_mutex_t compiler_retry_lock = PTHREAD_MUTEX_INITIALIZER;
 static id compile_with_retry(const char *kind_name, NSError **out_error, id (^build)(NSError **))
 {
     dispatch_semaphore_t sem = compiler_xpc_sem();
+    u64 bt_2602 = bt_begin();
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    bt_end(BT_COMPILER_WAIT, bt_2602);
     NSError *err = nil;
     id obj = build(&err);
     dispatch_semaphore_signal(sem);
@@ -2587,7 +3546,9 @@ static id compile_with_retry(const char *kind_name, NSError **out_error, id (^bu
             fprintf(stderr, "macbox_metal: compiler service interrupted; retrying %s pipeline (%d/2)\n", kind_name, retry + 1);
             usleep((useconds_t)(100000u << retry));
             err = nil;
+            u64 bt_2612 = bt_begin();
             dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+            bt_end(BT_COMPILER_WAIT, bt_2612);
             obj = build(&err);
             dispatch_semaphore_signal(sem);
         }
@@ -2636,7 +3597,9 @@ static NTSTATUS make_pipeline(void *p)
             if (pipeline) {
                 enqueue_archive_add(ARCHIVE_KIND_COMPUTE, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                     NSError *e = nil;
+                    u64 bt_2661 = bt_begin();
                     if (![wa addComputePipelineFunctionsWithDescriptor:cd error:&e]) archive_warn(&archive_add_failures, "compute pipeline registration", wp, e.localizedDescription.UTF8String);
+                    bt_end(BT_ARCHIVE_ADD, bt_2661);
                 });
             }
         }
@@ -2645,7 +3608,7 @@ static NTSTATUS make_pipeline(void *p)
             SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
             return 0;
         }
-        a->handle = hand_out(pipeline);
+        a->handle = hand_out_k(pipeline, AK_CPIPE);
         if (stats_enabled() >= 2) {
             gprof_note_cpipe(a->handle, (const uint8_t *)(uintptr_t)a->dxil, a->len,
                              a->threads_x, a->threads_y, a->threads_z);
@@ -2781,7 +3744,9 @@ static NTSTATUS make_graphics(void *p)
                     if (pipeline && fragment) {
                         enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
+                            u64 bt_2806 = bt_begin();
                             if (![wa addRenderPipelineFunctionsWithDescriptor:d error:&e]) archive_warn(&archive_add_failures, "render pipeline registration", wp, e.localizedDescription.UTF8String);
+                            bt_end(BT_ARCHIVE_ADD, bt_2806);
                         });
                     }
                 }
@@ -2875,7 +3840,7 @@ static NTSTATUS make_graphics(void *p)
                 SAY(a->err, "pipeline: %s", error.localizedDescription.UTF8String ?: "?");
                 return 0;
             }
-            a->handle = hand_out(pipeline);
+            a->handle = hand_out_k(pipeline, AK_RPIPE);
             a->ok = 1;
         }
     return 0;
@@ -2908,7 +3873,7 @@ static NTSTATUS make_depth(void *p)
         }
         id<MTLDepthStencilState> state = [device newDepthStencilStateWithDescriptor:d];
         if (!state) return 0;
-        a->handle = hand_out(state);
+        a->handle = hand_out_k(state, AK_DEPTH);
         a->ok = 1;
     }
     return 0;
@@ -2962,6 +3927,8 @@ enum {
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
+    K_DRAIN = 32,    // MACBOX_DRAIN_BEFORE: wait (1: and wait until the GPU has finished what is committed here);
+                     // the command buffer being filled is ended and committed, encoding goes on in a new one
 };
 // Header bit 32 on K_BARRIER: texture-only barrier that cannot synchronize
 // indirect argument buffers, so clamp look-ahead may batch across it while
@@ -2997,7 +3964,8 @@ static const char *CLAMP_SOURCE =
     "        g = uint3(g.x <= widest ? g.x : 65535u, min(g.y, 65535u), min(g.z, 65535u));\n"
     "        if ((g.y != 0 && g.x > (1u << 20) / g.y) || (g.z != 0 && g.x * g.y > (1u << 20) / g.z)) g = uint3(0);\n"
     "    } else {\n"
-    "        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));\n"
+    "        // issue #66: mesh records can arrive as (n,0,0);\n"
+    "        g = uint3(min(g.x, 65535u), g.x ? 1u : min(g.y, 1u), g.x ? 1u : min(g.z, 1u));\n"
     "    }\n"
     "    d[0] = g.x; d[1] = g.y; d[2] = g.z; d[3] = 0; d[4] = 0;\n"
     "    return g.x * g.y * g.z * (kind == 2 ? 64u : 128u);\n"
@@ -3096,8 +4064,10 @@ static id<MTLBuffer> acquire_private_scratch(
     }
     u64 want = (bytes + 65535ull) & ~65535ull;
     if (want < (1ull << 20)) want = 1ull << 20;
+    u64 bt_3122 = bt_begin();
     id<MTLBuffer> next = [device newBufferWithLength:want
                                              options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+    bt_end(BT_NEW_BUFFER, bt_3122);
     if (!next) return nil;
     for (int i = 0; i < cap_slots; i++) {
         if (!ring[i] || serials[i] <= done_serial) {
@@ -3317,10 +4287,7 @@ static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage
     if (mfx_out && mfx_out_w == w && mfx_out_h == h && (mfx_out_usage & need) == need) return mfx_out;
     if (mfx_out) {
         [cb_retain addObject:mfx_out];
-        os_unfair_lock_lock(&residency_lock);
-        [residency removeAllocation:mfx_out];
-        residency_removed++;
-        os_unfair_lock_unlock(&residency_lock);
+        leave_residency(mfx_out);
         mfx_out = nil;
     }
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
@@ -3328,7 +4295,9 @@ static id<MTLTexture> ensure_mfx_out(NSUInteger w, NSUInteger h, MTLTextureUsage
     d.storageMode = MTLStorageModePrivate;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     d.usage = need;
+    u64 bt_3351 = bt_begin();
     mfx_out = [device newTextureWithDescriptor:d];
+    bt_end(BT_NEW_TEXTURE, bt_3351);
     if (mfx_out) {
         make_resident(mfx_out);
         mfx_out_w = w;
@@ -3346,7 +4315,9 @@ static id<MTLTexture> ensure_mfx_exp(void)
     d.storageMode = MTLStorageModePrivate;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    u64 bt_3369 = bt_begin();
     mfx_exp = [device newTextureWithDescriptor:d];
+    bt_end(BT_NEW_TEXTURE, bt_3369);
     if (mfx_exp) make_resident(mfx_exp);
     return mfx_exp;
 }
@@ -3576,7 +4547,26 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
 // 7: encodes one stream into one command buffer and commits it. `serial`
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
-struct submit_args { u64 stream, words, ok, serial, bad; };
+// a stream command's kind class for the submit's k_* timers
+// (0 draw, 1 dispatch, 2 indirect, 3 copy, 4 pass, 5 state, 6 upscale).
+static inline int bt_kclass(u64 kind)
+{
+    switch (kind) {
+    case K_DRAW: case K_DRAW_INDEXED: case K_DRAW_MESH: case K_DRAW_GEOMETRY: return 0;
+    case K_DISPATCH: case K_CLEAR_UAV: case K_EXPAND_RECTS_INDIRECT: return 1;
+    case K_INDIRECT: return 2;
+    case K_COPY: case K_FILL: case K_UPLOAD: case K_DOWNLOAD: case K_COPY_TEXTURE: case K_RESOLVE: case K_SYNC_DEPTH: return 3;
+    case K_PASS: case K_END_PASS: return 4;
+    case K_SPATIAL_UPSCALE: case K_TEMPORAL_UPSCALE: case K_METALFX_INTERPOLATE: return 6;
+    default: return 5;
+    }
+}
+
+// `ph` = this call's parts (ns): submit-lock wait, new command
+// buffers, residency-lock waits, residency commits, the command stream by
+// kind (draw, dispatch, indirect, copy, pass, state, upscale), commits.
+enum { SP_LOCK, SP_CB_NEW, SP_RES_LOCK, SP_RES_COMMIT, SP_K0, SP_CB_COMMIT = SP_K0 + 7, SP_COUNT };
+struct submit_args { u64 stream, words, ok, serial, bad; u64 ph[SP_COUNT]; u64 drains, drain_empty, drain_ns; };
 static NTSTATUS submit(void *p)
 {
     struct submit_args *a = p;
@@ -3584,8 +4574,22 @@ static NTSTATUS submit(void *p)
         const u64 *w = (const u64 *)(uintptr_t)a->stream;
         // Encoded and committed under the submit lock, in one piece: fence
         // waits are ordered as encoded (see `present`).
+        u64 bt_sub = bt_begin();
+        u64 *sph = a->ph;
+        for (int i = 0; i < SP_COUNT; i++) sph[i] = 0;
+        a->drains = 0;
+        a->drain_empty = 0;
+        a->drain_ns = 0;
+        // k_nested: the residency and command-buffer parts timed inside the
+        // current command (FLUSH_RESIDENCY / FLUSH_PRE_MFX), taken off its k_* time.
+        u64 kn[7] = {0}, kmax[7] = {0}, k_t0 = 0, k_nested = 0;
+        int k_prev = -1;
+        u64 bt_sl = bt_begin();
         pthread_mutex_lock(&submit_lock);
+        sph[SP_LOCK] += bt_end(BT_SUBMIT_LOCK, bt_sl);
+        u64 bt_cn = bt_begin();
         id<MTLCommandBuffer> commands = [queue commandBufferWithUnretainedReferences];
+        sph[SP_CB_NEW] += bt_end(BT_CB_NEW, bt_cn);
         NSMutableArray *cb_retain = nil;
         id<MTLComputeCommandEncoder> compute = nil;
         id<MTLBlitCommandEncoder> blit = nil;
@@ -3702,22 +4706,29 @@ static NTSTATUS submit(void *p)
                 gprof_cur = -1; \
             } \
             [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; }
-#define FLUSH_RESIDENCY() do { \
+#define FLUSH_RESIDENCY(path) do { \
+            u64 _rl = bt_begin(); \
             os_unfair_lock_lock(&residency_lock); \
-            if (residency_added) { \
-                u64 _r0 = st_on ? now_ns() : 0; \
-                [residency commit]; \
+            u64 _rlns = bt_end(BT_RES_LOCK, _rl); \
+            sph[SP_RES_LOCK] += _rlns; \
+            u64 _r0 = st_on ? now_ns() : 0; \
+            u64 _rc = bt_begin(); \
+            if (commit_residency_locked(0, (path))) { \
                 if (st_on) st_rcom_ns += now_ns() - _r0; \
-                residency_added = 0; \
-                residency_removed = 0; \
                 st_rcom++; \
             } \
+            u64 _rcns = bt_since(_rc); \
+            sph[SP_RES_COMMIT] += _rcns; \
+            k_nested += _rlns + _rcns; \
             os_unfair_lock_unlock(&residency_lock); \
         } while (0)
-#define FLUSH_PRE_MFX() do { \
+// The command buffer being filled is ended and committed, and encoding goes
+// on in a new one; `path`: whose residency commit this is (RP_MFX, RP_DRAIN).
+#define FLUSH_PRE_MFX() FLUSH_COMMIT(RP_MFX)
+#define FLUSH_COMMIT(path) do { \
             if (render || rfence_armed) { BLIT END_BLIT } \
             else { END_COMPUTE END_BLIT END_RENDER } \
-            FLUSH_RESIDENCY(); \
+            FLUSH_RESIDENCY(path); \
             if (cb_encoded) { \
                 id<MTLCommandBuffer> _pre_cb = commands; \
                 u64 _pre_ser = last_serial + 1; \
@@ -3737,8 +4748,8 @@ static NTSTATUS submit(void *p)
                     } \
                 }]; \
                 attach_residency(_pre_cb); \
-                [_pre_cb commit]; \
-                commands = [queue commandBufferWithUnretainedReferences]; \
+                { u64 bt_pre = bt_begin(); [_pre_cb commit]; u64 _c = bt_end(BT_CB_COMMIT, bt_pre); sph[SP_CB_COMMIT] += _c; k_nested += _c; } \
+                { u64 bt_cn2 = bt_begin(); commands = [queue commandBufferWithUnretainedReferences]; u64 _c = bt_end(BT_CB_NEW, bt_cn2); sph[SP_CB_NEW] += _c; k_nested += _c; } \
                 cb_encoded = 0; \
                 sub_cb_committed = 1; \
                 st_extra_cbs++; \
@@ -3816,7 +4827,9 @@ static NTSTATUS submit(void *p)
             }
             if (!scratch) {
                 u64 want = (scratch_bytes + 65535) & ~65535ull;
+                u64 bt_3836 = bt_begin();
                 scratch = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                bt_end(BT_NEW_BUFFER, bt_3836);
                 if (scratch) {
                     for (int i = 0; i < 32; i++) {
                         if (!scratch_buf[i] || scratch_serial[i] <= done_serial) {
@@ -3847,7 +4860,9 @@ static NTSTATUS submit(void *p)
             if (!tlab) {
                 u64 want = (tlab_bytes + 262143) & ~262143ull;
                 if (want < 1048576) want = 1048576;
+                u64 bt_3867 = bt_begin();
                 tlab = [device newBufferWithLength:want options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+                bt_end(BT_NEW_BUFFER, bt_3867);
                 if (tlab) {
                     for (int i = 0; i < 32; i++) {
                         if (!tlab_buf[i] || tlab_serial[i] <= done_serial) {
@@ -3868,6 +4883,20 @@ static NTSTATUS submit(void *p)
         while (at < a->words) {
             u64 header = w[at];
             u64 kind = header & 0xffff, len = (header >> 16) & 0xffff;
+            // the previous command's time, by kind (one clock read per command).
+            if (bt_sub && bt_kinds) {
+                u64 k_t = mach_absolute_time();
+                if (k_prev >= 0) {
+                    u64 ns = (k_t - k_t0) * bt_base.numer / bt_base.denom;
+                    ns -= ns < k_nested ? ns : k_nested;
+                    sph[SP_K0 + k_prev] += ns;
+                    kn[k_prev]++;
+                    if (ns > kmax[k_prev]) kmax[k_prev] = ns;
+                }
+                k_prev = bt_kclass(kind);
+                k_t0 = k_t;
+                k_nested = 0;
+            }
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
             switch (kind) {
@@ -4872,6 +5901,7 @@ static NTSTATUS submit(void *p)
                         }
                         mfx_temporal = [md newTemporalScalerWithDevice:device];
                         if (mfx_temporal) {
+                            atomic_fetch_add_explicit(&acct_mfx_made, 1, memory_order_relaxed);
                             mfx_temporal_k = want;
                             just_created = 1;
                             fprintf(stderr, "macbox_metal: MetalFX temporal scaler created %lux%lu -> %lux%lu (cfmt=%lu dfmt=%lu mfmt=%lu rfmt=%lu auto_exp=%d dyn=%d)\n",
@@ -4940,7 +5970,9 @@ static NTSTATUS submit(void *p)
                             // internal resources, ANE handoff, and completion handler are isolated
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            u64 bt_4963 = bt_begin();
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            bt_end(BT_MFX_ENCODE, bt_4963);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -4962,7 +5994,9 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            u64 bt_4985 = bt_begin();
                             [mfx_cb commit];
+                            bt_end(BT_CB_COMMIT, bt_4985);
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
@@ -5073,7 +6107,10 @@ static NTSTATUS submit(void *p)
                         sd.outputHeight = want.out_h;
                         sd.colorProcessingMode = want.mode;
                         mfx_spatial = [sd newSpatialScalerWithDevice:device];
-                        if (mfx_spatial) mfx_spatial_k = want;
+                        if (mfx_spatial) {
+                            atomic_fetch_add_explicit(&acct_mfx_made, 1, memory_order_relaxed);
+                            mfx_spatial_k = want;
+                        }
                     }
                     if (mfx_spatial && (color_view.usage & mfx_spatial.colorTextureUsage) == mfx_spatial.colorTextureUsage) {
                         if (!cb_retain) cb_retain = [NSMutableArray new];
@@ -5086,7 +6123,9 @@ static NTSTATUS submit(void *p)
                             mfx_spatial.inputContentHeight = in_h;
                             mfx_spatial.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            u64 bt_5109 = bt_begin();
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            bt_end(BT_MFX_ENCODE, bt_5109);
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -5108,7 +6147,9 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            u64 bt_5131 = bt_begin();
                             [mfx_cb commit];
+                            bt_end(BT_CB_COMMIT, bt_5131);
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
@@ -5213,7 +6254,9 @@ static NTSTATUS submit(void *p)
                             fg.depthReversed = depth_rev ? YES : NO;
                             fg.fence = fence;
                             id<MTLCommandBuffer> mfx_cb = [queue commandBuffer];
+                            u64 bt_5236 = bt_begin();
                             [fg encodeToCommandBuffer:mfx_cb];
+                            bt_end(BT_MFX_ENCODE, bt_5236);
                             fg.colorTexture = nil;
                             fg.prevColorTexture = nil;
                             fg.depthTexture = nil;
@@ -5242,7 +6285,9 @@ static NTSTATUS submit(void *p)
                                 }
                             }];
                             attach_residency(mfx_cb);
+                            u64 bt_5265 = bt_begin();
                             [mfx_cb commit];
+                            bt_end(BT_CB_COMMIT, bt_5265);
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             encoded = 1;
@@ -5409,7 +6454,9 @@ static NTSTATUS submit(void *p)
                     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead
                         | (dst_t.pixelFormat != fmt ? MTLTextureUsagePixelFormatView : 0);
                     td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+                    u64 bt_5432 = bt_begin();
                     tmp_t = [device newTextureWithDescriptor:td];
+                    bt_end(BT_NEW_TEXTURE, bt_5432);
                     if (!tmp_t) break;
                     blit_src = tmp_t;
                     if (dst_t.pixelFormat != fmt) {
@@ -5480,6 +6527,29 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             }
+            case K_DRAIN: {
+                // MACBOX_DRAIN_BEFORE (crates/gdk-gpu/src/drain_before.rs): FLUSH_COMMIT ends the
+                // encoders, commits residency and the command buffer with a completion handler, and
+                // opens a new command buffer, as before an upscaler; with nothing encoded since the
+                // last commit it commits nothing (counted as empty). The clamp look-ahead stops here
+                // (K_DRAIN is not in its list of kinds it may pass).
+                // Its residency commit is booked under its own path (RP_DRAIN, `d` in `res=[...]`);
+                // the `:wait` wait is taken off this command's k_* time (it is in `drain=[... ms=]`).
+                if (len != 2) { ok = 0; break; }
+                u64 dr_t0 = now_ns();
+                id<MTLCommandBuffer> dr_prev = commands;
+                FLUSH_COMMIT(RP_DRAIN);
+                if (dr_prev == commands) {
+                    a->drain_empty++;
+                } else if (o[0]) {
+                    u64 dr_w0 = now_ns();
+                    [dr_prev waitUntilCompleted];
+                    k_nested += now_ns() - dr_w0;
+                }
+                a->drains++;
+                a->drain_ns += now_ns() - dr_t0;
+                break;
+            }
             default:
                 ok = 0;
             }
@@ -5489,6 +6559,15 @@ static NTSTATUS submit(void *p)
         END_COMPUTE
         END_BLIT
         END_RENDER
+        // the last command (and the encoders' ends), then the kinds' totals.
+        if (bt_sub && bt_kinds && k_prev >= 0) {
+            u64 ns = bt_since(k_t0);
+            ns -= ns < k_nested ? ns : k_nested;
+            sph[SP_K0 + k_prev] += ns;
+            kn[k_prev]++;
+            if (ns > kmax[k_prev]) kmax[k_prev] = ns;
+        }
+        for (int k = 0; k < 7; k++) bt_add(BT_K_DRAW + k, kn[k], sph[SP_K0 + k], kmax[k]);
         free(clamped_at);
         free(rect_offs);
 #undef GPROF_CPIPE
@@ -5499,6 +6578,7 @@ static NTSTATUS submit(void *p)
 #undef END_BLIT
 #undef END_RENDER
 #undef FLUSH_PRE_MFX
+#undef FLUSH_COMMIT
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
 #undef BLIT
@@ -5509,18 +6589,22 @@ static NTSTATUS submit(void *p)
             }
             if (gprof_slot >= 0) atomic_store(&gprof_ring_busy[gprof_slot], 0);
             a->bad = at;
+            note_submit_release();
             pthread_mutex_unlock(&submit_lock);
+            res_grave_flush();
+            bt_end(BT_SUBMIT, bt_sub);
             return 0;
         }
+        u64 bt_rl = bt_begin();
         os_unfair_lock_lock(&residency_lock);
-        if (residency_added) {
-            u64 r0 = st_on ? now_ns() : 0;
-            [residency commit];
+        sph[SP_RES_LOCK] += bt_end(BT_RES_LOCK, bt_rl);
+        u64 r0 = st_on ? now_ns() : 0;
+        u64 bt_rc = bt_begin();
+        if (commit_residency_locked(0, RP_BATCH)) {
             if (st_on) st_rcom_ns += now_ns() - r0;
-            residency_added = 0;
-            residency_removed = 0;
             st_rcom++;
         }
+        sph[SP_RES_COMMIT] += bt_since(bt_rc);
         os_unfair_lock_unlock(&residency_lock);
         if (st_on) {
             gstats.cbs += 1 + st_extra_cbs;
@@ -5682,10 +6766,15 @@ static NTSTATUS submit(void *p)
             while (seen < serial && !atomic_compare_exchange_weak(completion_word, &seen, serial)) {}
         }];
         attach_residency(commands);
+        u64 bt_5702 = bt_begin();
         [commands commit];
+        sph[SP_CB_COMMIT] += bt_end(BT_CB_COMMIT, bt_5702);
+        note_submit_release();
         pthread_mutex_unlock(&submit_lock);
+        res_grave_flush();
         a->serial = serial;
         a->ok = 1;
+        bt_end(BT_SUBMIT, bt_sub);
     }
     return 0;
 }
@@ -5697,7 +6786,9 @@ static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
     @autoreleasepool {
+        u64 bt_5717 = bt_begin();
         [event waitUntilSignaledValue:a->serial timeoutMS:a->timeout_ms];
+        bt_end(BT_EVENT_WAIT, bt_5717);
         a->done = event.signaledValue;
     }
     return 0;
@@ -5712,19 +6803,20 @@ static const NSUInteger TEX_HEAP_BYTES = 32ull << 20;
 static const NSUInteger RT_HEAP_BYTES = 64ull << 20;
 static const NSUInteger TEX_HEAP_MAX_ALLOC = 64ull << 20;
 
+// PREWARM_HEAP marks the heaps it makes ahead until their first use.
+static const char prewarm_key;
 static void prune_heap_pool_locked(NSMutableArray<id<MTLHeap>> *pool, NSUInteger keep, _Atomic u64 *cnt_p, _Atomic u64 *bytes_p)
 {
     if (!pool || pool.count <= keep) return;
     for (NSInteger k = (NSInteger)pool.count - 1; k >= 0 && pool.count > keep; k--) {
         id<MTLHeap> eh = pool[(NSUInteger)k];
+        // PREWARM_HEAP: a heap made ahead stays until its first use.
+        if (res_prewarm && objc_getAssociatedObject(eh, &prewarm_key)) continue;
         if (eh.usedSize == 0) {
             u64 sz = (u64)eh.allocatedSize;
             atomic_fetch_sub(cnt_p, 1);
             atomic_fetch_sub(bytes_p, sz);
-            os_unfair_lock_lock(&residency_lock);
-            [residency removeAllocation:eh];
-            residency_removed++;
-            os_unfair_lock_unlock(&residency_lock);
+            leave_residency(eh);
             [pool removeObjectAtIndex:(NSUInteger)k];
         }
     }
@@ -5758,7 +6850,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
     for (NSUInteger k = 0; k < count; k++) {
         id<MTLHeap> h = pool[k];
         if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+            u64 bt_5778 = bt_begin();
             t = [h newTextureWithDescriptor:d];
+            bt_end(BT_NEW_TEXTURE, bt_5778);
             if (t) break;
         }
     }
@@ -5770,7 +6864,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        u64 bt_5790 = bt_begin();
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+        bt_end(BT_NEW_HEAP, bt_5790);
         if (h) {
             make_resident(h);
             if (is_rt) {
@@ -5781,7 +6877,9 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
                 atomic_fetch_add(&res_th_bytes, (u64)h.allocatedSize);
             }
             [pool addObject:h];
+            u64 bt_5801 = bt_begin();
             t = [h newTextureWithDescriptor:d];
+            bt_end(BT_NEW_TEXTURE, bt_5801);
         }
     }
     os_unfair_lock_unlock(&tex_heap_lock);
@@ -5811,19 +6909,27 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        // Private textures are their own allocations unless MACBOX_METAL_TEX_HEAPS=1:
+        // a freed texture's memory goes back at once, where heaps kept a loading
+        // peak wired, and past ~22 GiB resident macOS keeps unwiring and wiring
+        // it all again before every command buffer.
+        static int tex_heaps_on = -1;
+        if (tex_heaps_on < 0) { const char *v = getenv("MACBOX_METAL_TEX_HEAPS"); tex_heaps_on = v && strcmp(v, "1") == 0; }
+        if (a->storage == MTLStorageModePrivate && tex_heaps_on) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
+        u64 bt_5841 = bt_begin();
         if (!t) t = [device newTextureWithDescriptor:d];
+        bt_end(BT_NEW_TEXTURE, bt_5841);
         if (!t) return 0;
         if (!pooled) {
-            make_resident(t);
+            make_resident_in(t, 1);
             atomic_fetch_add(&res_stex_cnt, 1);
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);
         }
         a->resource_id = t.gpuResourceID._impl;
-        a->handle = hand_out(t);
+        a->handle = hand_out_k(t, pooled ? AK_HTEX : AK_TEX);
         a->ok = 1;
     }
     return 0;
@@ -5858,7 +6964,7 @@ static NTSTATUS make_sampler(void *p)
         id<MTLSamplerState> s = [device newSamplerStateWithDescriptor:d];
         if (!s) return 0;
         a->resource_id = s.gpuResourceID._impl;
-        a->handle = hand_out(s);
+        a->handle = hand_out_k(s, AK_SAMPLER);
         a->ok = 1;
     }
     return 0;
@@ -5903,7 +7009,7 @@ static NTSTATUS make_view(void *p)
                                                     swizzle:s];
         if (!v) return 0;
         a->resource_id = v.gpuResourceID._impl;
-        a->handle = hand_out(v);
+        a->handle = hand_out_k(v, AK_VIEW);
         a->ok = 1;
     }
     return 0;
@@ -5934,14 +7040,18 @@ static NTSTATUS make_buffer_view(void *p)
                                                                                          width:a->width
                                                                                resourceOptions:b.resourceOptions
                                                                                          usage:usage];
+        u64 bt_5960 = bt_begin();
         id<MTLTexture> t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+        bt_end(BT_NEW_TEXTURE, bt_5960);
         if (!t && (usage & MTLTextureUsageShaderWrite)) {
             d.usage = MTLTextureUsageShaderRead;
+            u64 bt_5963 = bt_begin();
             t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
+            bt_end(BT_NEW_TEXTURE, bt_5963);
         }
         if (!t) return 0;
         a->resource_id = t.gpuResourceID._impl;
-        a->handle = hand_out(t);
+        a->handle = hand_out_k(t, AK_VIEW);
         a->ok = 1;
     }
     return 0;
@@ -5952,6 +7062,54 @@ static NTSTATUS make_buffer_view(void *p)
 // physical-page sections.
 static const NSUInteger BUF_HEAP_BYTES = 256ull << 20;
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
+
+// PREWARM_HEAP (see `res_defer`): the most room any buffer heap has left
+// (under `buf_heap_lock`).
+static NSUInteger buf_heaps_room_locked(void)
+{
+    NSUInteger best = 0;
+    for (id<MTLHeap> h in buf_heaps) {
+        NSUInteger room = [h maxAvailableSizeWithAlignment:16384];
+        if (room > best) best = room;
+    }
+    return best;
+}
+// On EAGER's helper: makes the next buffer heap while the heaps still have
+// room, made resident (committed by the helper after a present, or by the
+// next submit, before any command buffer can use it). Made outside
+// `buf_heap_lock` (a 256 MiB heap takes a while); marked so prune keeps it
+// until a buffer is placed in it.
+static void buf_heap_prewarm(void)
+{
+    os_unfair_lock_lock(&buf_heap_lock);
+    int need = buf_heaps && buf_heaps_room_locked() < 2 * BUF_HEAP_MAX_ALLOC;
+    os_unfair_lock_unlock(&buf_heap_lock);
+    if (!need) return;
+    MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
+    hd.type = MTLHeapTypeAutomatic;
+    hd.storageMode = MTLStorageModeShared;
+    hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
+    hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+    hd.size = BUF_HEAP_BYTES;
+    u64 bt = bt_begin();
+    id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+    bt_end(BT_NEW_HEAP, bt);
+    if (!h) return;
+    objc_setAssociatedObject(h, &prewarm_key, @1, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    os_unfair_lock_lock(&buf_heap_lock);
+    if (buf_heaps_room_locked() < 2 * BUF_HEAP_MAX_ALLOC) {
+        // Resident before any thread can place a buffer in it (DEFER: never waits).
+        make_resident(h);
+        atomic_fetch_add(&res_bh_cnt, 1);
+        atomic_fetch_add(&res_bh_bytes, (u64)h.allocatedSize);
+        [buf_heaps addObject:h];
+        atomic_fetch_add_explicit(&res_prewarmed, 1, memory_order_relaxed);
+        h = nil;
+    }
+    os_unfair_lock_unlock(&buf_heap_lock);
+    // Not needed after all (a make_buffer made a heap meanwhile): `h` is
+    // dropped here, never in a set.
+}
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless
 // `flags & 1`, for overwrite-only staging/copy buffers) for backing a
@@ -5976,10 +7134,14 @@ static NTSTATUS make_buffer(void *p)
                 for (NSUInteger k = 0; k < count; k++) {
                     id<MTLHeap> h = buf_heaps[k];
                     if ([h maxAvailableSizeWithAlignment:sa.align] >= sa.size) {
+                        u64 bt_6002 = bt_begin();
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
+                        bt_end(BT_NEW_BUFFER, bt_6002);
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
                             b = cand;
                             pooled = 1;
+                            if (res_prewarm && objc_getAssociatedObject(h, &prewarm_key))
+                                objc_setAssociatedObject(h, &prewarm_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                             break;
                         }
                     }
@@ -5992,20 +7154,26 @@ static NTSTATUS make_buffer(void *p)
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
                     hd.size = BUF_HEAP_BYTES;
+                    u64 bt_6018 = bt_begin();
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
+                    bt_end(BT_NEW_HEAP, bt_6018);
                     if (h) {
                         make_resident(h);
                         atomic_fetch_add(&res_bh_cnt, 1);
                         atomic_fetch_add(&res_bh_bytes, (u64)h.allocatedSize);
                         [buf_heaps addObject:h];
+                        u64 bt_6024 = bt_begin();
                         id<MTLBuffer> cand = [h newBufferWithLength:a->len options:opts];
+                        bt_end(BT_NEW_BUFFER, bt_6024);
                         if (cand && ((uintptr_t)cand.contents & 0x3fffull) == 0) {
                             b = cand;
                             pooled = 1;
                         }
                     }
                 }
+                int prewarm = res_prewarm && pooled && buf_heaps_room_locked() < 2 * BUF_HEAP_MAX_ALLOC;
                 os_unfair_lock_unlock(&buf_heap_lock);
+                if (prewarm && !atomic_exchange(&res_prewarm_needed, 1)) res_eager_wake(1);
             }
         }
         if (pooled) {
@@ -6015,13 +7183,15 @@ static NTSTATUS make_buffer(void *p)
                 memset(b.contents, 0, a->len);
             }
         } else {
+            u64 bt_6041 = bt_begin();
             b = [device newBufferWithLength:a->len options:opts];
+            bt_end(BT_NEW_BUFFER, bt_6041);
             if (!b) return 0;
             make_resident(b);
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
         }
-        a->handle = hand_out(b);
+        a->handle = hand_out_k(b, pooled ? AK_HBUF : AK_BUF);
         a->gpu = b.gpuAddress;
         a->cpu = (u64)(uintptr_t)b.contents;
         a->ok = 1;
@@ -6053,6 +7223,945 @@ static NTSTATUS archive_stats(void *p)
     return 0;
 }
 
+struct thread_qos_args {
+    u64 qos_class;
+    u64 relative;
+    u64 rt_period_ns;
+    u64 rt_comp_ns;
+    u64 rt_constraint_ns;
+    u64 ok;
+    u64 qos_rc;
+    u64 rt_kr;
+};
+
+static NTSTATUS set_thread_qos(void *p)
+{
+    struct thread_qos_args *a = p;
+    int rc = pthread_set_qos_class_self_np((qos_class_t)a->qos_class, (int)(int64_t)a->relative);
+    a->qos_rc = (u64)(int64_t)rc;
+    a->rt_kr = 0;
+    int ok = (rc == 0);
+    if (a->rt_period_ns > 0) {
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        double ns_to_abs = (double)tb.denom / (double)tb.numer;
+        thread_time_constraint_policy_data_t tc;
+        tc.period = (uint32_t)((double)a->rt_period_ns * ns_to_abs);
+        tc.computation = (uint32_t)((double)a->rt_comp_ns * ns_to_abs);
+        tc.constraint = (uint32_t)((double)a->rt_constraint_ns * ns_to_abs);
+        tc.preemptible = 1;
+        kern_return_t kr = thread_policy_set(
+            mach_thread_self(),
+            THREAD_TIME_CONSTRAINT_POLICY,
+            (thread_policy_t)&tc,
+            THREAD_TIME_CONSTRAINT_POLICY_COUNT
+        );
+        a->rt_kr = (u64)(int64_t)kr;
+        if (kr == KERN_SUCCESS) ok = 1;
+    } else if (!ok) {
+        thread_precedence_policy_data_t prec;
+        prec.importance = 31;
+        kern_return_t kr = thread_policy_set(
+            mach_thread_self(),
+            THREAD_PRECEDENCE_POLICY,
+            (thread_policy_t)&prec,
+            THREAD_PRECEDENCE_POLICY_COUNT
+        );
+        a->rt_kr = (u64)(int64_t)kr;
+        if (kr == KERN_SUCCESS) ok = 1;
+    }
+    a->ok = ok ? 1 : 0;
+    return 0;
+}
+
+/* The calling thread's processor time (user + system, ns) for the gap
+   tracker of the diagnostic build (crates/gdk-gpu/src/diag_gap.rs): Wine's
+   GetThreadTimes gives the process's times on macOS and
+   QueryThreadCycleTime is a stub. One syscall (thread_selfusage), no lock. */
+struct thread_cpu_args {
+    u64 ns;
+    u64 ok;
+};
+
+static NTSTATUS thread_cpu(void *p)
+{
+    struct thread_cpu_args *a = p;
+    u64 ns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+    a->ns = ns;
+    a->ok = ns != 0;
+    return 0;
+}
+
+/* The process's and the machine's VM counters for the slow-step report of
+   the diagnostic build (crates/gdk-gpu/src/diag_step.rs, `vm=`), read once
+   per present: task_info(TASK_EVENTS_INFO) (faults, pageins, cow_faults,
+   csw: 32-bit) and host_statistics64(HOST_VM_INFO64) (pageins,
+   decompressions, compressions, swapins). ok: bit 0 / bit 1 per read.
+   `host` from the same host_statistics64 read: the machine's
+   free, wired and compressor-occupied pages, and the host page size. */
+struct task_events_args {
+    u64 v[8];
+    u64 ok;
+    u64 host[4];
+};
+
+static NTSTATUS task_events(void *p)
+{
+    struct task_events_args *a = p;
+    static mach_port_t host;
+    task_events_info_data_t ev;
+    vm_statistics64_data_t vm;
+    mach_msg_type_number_t n = TASK_EVENTS_INFO_COUNT;
+    a->ok = 0;
+    if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&ev, &n) == KERN_SUCCESS) {
+        a->v[0] = (u64)(uint32_t)ev.faults;
+        a->v[1] = (u64)(uint32_t)ev.pageins;
+        a->v[2] = (u64)(uint32_t)ev.cow_faults;
+        a->v[3] = (u64)(uint32_t)ev.csw;
+        a->ok |= 1;
+    }
+    if (!host)
+        host = mach_host_self();
+    n = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n) == KERN_SUCCESS) {
+        a->v[4] = vm.pageins;
+        a->v[5] = vm.decompressions;
+        a->v[6] = vm.compressions;
+        a->v[7] = vm.swapins;
+        a->host[0] = vm.free_count;
+        a->host[1] = vm.wire_count;
+        a->host[2] = vm.compressor_page_count;
+        static vm_size_t page;
+        if (!page && host_page_size(host, &page) != KERN_SUCCESS) page = 0;
+        a->host[3] = page;
+        a->ok |= 2;
+    }
+    return 0;
+}
+
+// heartbeat: begin (plain C: tools/macos/tests/heartbeat.sh compiles this block alone)
+// MACBOX_DIAG_HEARTBEAT=1, default off: the bridge half of
+// the "heartbeat" probe. The switch and the PE half are gdk-gpu's
+// diag_heartbeat.rs, which calls heartbeat_start; before that nothing here
+// runs, maps or allocates. One thread wakes every `period` and times, each on
+// memory the probe owns (four mappings of its own made at start; never the
+// title's or the layer's memory, no Metal object, no lock the layer or Wine
+// takes):
+//   R  mach_vm_region of its own one-page mapping: a map lookup, no page work
+//   P  mach_vm_protect of its own page, read-only and back on alternate wakes
+//   M  mprotect of another own page, likewise (the BSD call Wine makes)
+//   T  first touch of a fresh page: a 256-page pool written at 16 KiB steps
+//      and mapped anew (mmap MAP_FIXED, timed apart as `recycle`) after its
+//      last page, so every touch is one zero-fill fault (heartbeat.sh counts
+//      them; MADV_FREE_REUSABLE keeps the pages and gives no fault)
+//   S  a spin until 20 us have passed, on every 4th wake: how long it really
+//      took (time off the CPU inside it shows; the core's speed does not)
+//   L  how late the thread woke after the deadline it slept to (a critical
+//      kqueue timer, no coalescing slack)
+// This library is x86_64 (gdk-run.exe runs under Rosetta): every leg here
+// runs translated, M included; no leg in this process runs native arm64.
+// How to read a slow moment (VM-ZASTOJ.md section 5; W and Wl are the PE
+// side's VirtualProtect and its own wake lateness):
+//   kernel map lock      R, P and M rise together
+//   Wine's virtual lock  only W rises
+//   memory pressure      T rises (with compressions in vm=), R flat
+//   Rosetta              M rises with P flat (both translated here; measured
+//                        8.9x vs 1.3x under Rosetta, mechanism not established)
+//   scheduling           S and L (and Wl) rise
+//   GPU driver           everything flat
+// Samples go into a ring only the probe thread writes and only the present
+// reads (heartbeat_take). A full ring drops the NEW sample and counts it in
+// `dropped`; nothing is overwritten. The probe thread never allocates or logs.
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <pthread.h>
+#include <pthread/qos.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/event.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+enum { HB_R, HB_P, HB_M, HB_T, HB_S, HB_L, HB_LEGS };
+#define HB_PAGE 16384ull
+#define HB_POOL_PAGES 256ull
+#define HB_SPIN_NS 20000ull
+// S on every 4th wake only: 20 us on each wake alone would be 1% of a core
+// at 2 ms (measured: 35 us a wake with it, about 20 without).
+#define HB_SPIN_EVERY 4
+// The probe thread's QoS: DEFAULT, the class of the title's and Wine's
+// threads (none of them is raised; only the audio thread asks for more).
+// Lower (UTILITY/BACKGROUND) would put it on E-cores and measure its own
+// starvation; USER_INTERACTIVE would run it ahead of the threads it stands
+// in for, hiding the very waits S and L are for.
+#ifndef HB_QOS
+#define HB_QOS QOS_CLASS_DEFAULT
+#endif
+// One wake: its time (ns, the library's clock) and each leg's ns (saturated at 2^32-1).
+struct hb_sample {
+    uint64_t t;
+    uint32_t v[HB_LEGS];
+};
+struct hb {
+    uint64_t period_abs, period_ns, spin_abs, spin_ns, cap, start_ns;
+    struct hb_sample *ring, *copy;
+    uint32_t *scratch;
+    _Atomic uint64_t head, tail;
+    _Atomic uint64_t dropped, overruns, errors, recycles, recycle_max, stop;
+    char *r_page, *p_page, *m_page, *pool;
+    mach_timebase_info_data_t tb;
+    pthread_t th;
+    mach_port_t port;
+    int started, qos_got, kq;
+};
+static inline uint64_t hb_ns(const struct hb *h, uint64_t abs) { return abs * h->tb.numer / h->tb.denom; }
+static inline uint32_t hb_u32(uint64_t ns) { return ns > 0xffffffffull ? 0xffffffffu : (uint32_t)ns; }
+static volatile uint64_t hb_sink;
+static void hb_spin(uint64_t iters)
+{
+    uint64_t x = 0x9e3779b97f4a7c15ull ^ iters;
+    for (uint64_t i = 0; i < iters; i++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+    }
+    hb_sink = x;
+}
+// A private mapping of its own, 16 KiB aligned, with its own VM tag (240 +
+// `tag`) so the kernel never merges it with a neighbour: each is one entry.
+static char *hb_map(uint64_t bytes, int tag)
+{
+    mach_vm_address_t a = 0;
+    bytes = (bytes + HB_PAGE - 1) & ~(HB_PAGE - 1);
+    if (mach_vm_map(mach_task_self(), &a, bytes, HB_PAGE - 1, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(240 + tag),
+                    MEMORY_OBJECT_NULL, 0, FALSE,
+                    VM_PROT_DEFAULT, VM_PROT_ALL, VM_INHERIT_NONE) != KERN_SUCCESS)
+        return NULL;
+    return (char *)(uintptr_t)a;
+}
+static void hb_push(struct hb *h, const struct hb_sample *s)
+{
+    uint64_t hd = atomic_load_explicit(&h->head, memory_order_relaxed);
+    uint64_t tl = atomic_load_explicit(&h->tail, memory_order_acquire);
+    if (hd - tl >= h->cap) {
+        atomic_fetch_add_explicit(&h->dropped, 1, memory_order_relaxed);
+        return;
+    }
+    h->ring[hd & (h->cap - 1)] = *s;
+    atomic_store_explicit(&h->head, hd + 1, memory_order_release);
+}
+// The consumer (one thread at a time): every sample since the last drain,
+// oldest first, into `out` (room for `cap`); returns how many.
+static uint64_t hb_drain(struct hb *h, struct hb_sample *out)
+{
+    uint64_t tl = atomic_load_explicit(&h->tail, memory_order_relaxed);
+    uint64_t hd = atomic_load_explicit(&h->head, memory_order_acquire);
+    uint64_t n = hd - tl;
+    for (uint64_t i = 0; i < n; i++)
+        out[i] = h->ring[(tl + i) & (h->cap - 1)];
+    atomic_store_explicit(&h->tail, hd, memory_order_release);
+    return n;
+}
+static void *hb_loop(void *arg)
+{
+    struct hb *h = arg;
+    sigset_t all;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, NULL);
+    pthread_setname_np("macbox_metal heartbeat");
+    mach_port_t task = mach_task_self();
+    uint64_t pool_at = 0, wakes = 0;
+    unsigned flip = 0;
+    uint64_t next = mach_absolute_time() + h->period_abs;
+    while (!atomic_load_explicit(&h->stop, memory_order_relaxed)) {
+        struct hb_sample s;
+        uint64_t now = mach_absolute_time(), late = 0;
+        if (now < next) {
+            // A one-shot critical timer: no coalescing slack (a plain
+            // mach_wait_until or nanosleep wakes 0.4-0.5 ms late here every
+            // time, which would bury L's signal).
+            struct kevent ev, out;
+            EV_SET(&ev, 1, EVFILT_TIMER, EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL,
+                   (intptr_t)hb_ns(h, next - now), NULL);
+            if (kevent(h->kq, &ev, 1, &out, 1, NULL) != 1) {
+                atomic_fetch_add_explicit(&h->errors, 1, memory_order_relaxed);
+                mach_wait_until(next);
+            }
+            now = mach_absolute_time();
+            late = now > next ? now - next : 0;
+        } else {
+            // The last wake's work ran past this deadline: no sleep, no lateness.
+            atomic_fetch_add_explicit(&h->overruns, 1, memory_order_relaxed);
+            next = now;
+        }
+        s.t = hb_ns(h, now);
+        s.v[HB_L] = hb_u32(hb_ns(h, late));
+        // S (every HB_SPIN_EVERY-th wake; 0 on the others): spin until 20 us
+        // have passed; any time off the CPU in between lengthens it.
+        uint64_t t0 = mach_absolute_time(), t1 = t0;
+        if (wakes++ % HB_SPIN_EVERY == 0) {
+            uint64_t spin_end = t0 + h->spin_abs;
+            do {
+                hb_spin(16);
+                t1 = mach_absolute_time();
+            } while (t1 < spin_end);
+        }
+        mach_vm_address_t ra = (mach_vm_address_t)(uintptr_t)h->r_page;
+        mach_vm_size_t rs = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = mach_vm_region(task, &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+        uint64_t t2 = mach_absolute_time();
+        kern_return_t kp = mach_vm_protect(task, (mach_vm_address_t)(uintptr_t)h->p_page, HB_PAGE, FALSE,
+                                           flip ? VM_PROT_READ : VM_PROT_DEFAULT);
+        uint64_t t3 = mach_absolute_time();
+        int rc = mprotect(h->m_page, HB_PAGE, flip ? PROT_READ : (PROT_READ | PROT_WRITE));
+        uint64_t t4 = mach_absolute_time();
+        if (pool_at < HB_POOL_PAGES) {
+            ((volatile char *)h->pool)[pool_at * HB_PAGE] = 1;
+            pool_at++;
+        }
+        uint64_t t5 = mach_absolute_time();
+        s.v[HB_S] = hb_u32(hb_ns(h, t1 - t0));
+        s.v[HB_R] = hb_u32(hb_ns(h, t2 - t1));
+        s.v[HB_P] = hb_u32(hb_ns(h, t3 - t2));
+        s.v[HB_M] = hb_u32(hb_ns(h, t4 - t3));
+        s.v[HB_T] = hb_u32(hb_ns(h, t5 - t4));
+        if (kr != KERN_SUCCESS || ra != (mach_vm_address_t)(uintptr_t)h->r_page || kp != KERN_SUCCESS || rc != 0)
+            atomic_fetch_add_explicit(&h->errors, 1, memory_order_relaxed);
+        hb_push(h, &s);
+        flip ^= 1;
+        if (pool_at == HB_POOL_PAGES) {
+            uint64_t r0 = mach_absolute_time();
+            void *m = mmap(h->pool, HB_POOL_PAGES * HB_PAGE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED,
+                           VM_MAKE_TAG(244), 0);
+            uint64_t rn = hb_ns(h, mach_absolute_time() - r0);
+            atomic_fetch_add_explicit(&h->recycles, 1, memory_order_relaxed);
+            uint64_t prev = atomic_load_explicit(&h->recycle_max, memory_order_relaxed);
+            if (rn > prev) atomic_store_explicit(&h->recycle_max, rn, memory_order_relaxed);
+            if (m == (void *)h->pool) {
+                pool_at = 0;
+            } else {
+                // The pool is gone: T stays 0 from here on, counted once.
+                atomic_fetch_add_explicit(&h->errors, 1, memory_order_relaxed);
+                pool_at = HB_POOL_PAGES + 1;
+            }
+        }
+        next += h->period_abs;
+    }
+    return NULL;
+}
+// Maps its memory, calibrates S and starts the thread; 0 with `err` set on failure.
+static int hb_start(struct hb *h, uint64_t period_us, char *err, size_t errlen)
+{
+    if (h->started) return 1;
+    mach_timebase_info(&h->tb);
+    h->period_ns = period_us * 1000ull;
+    h->period_abs = h->period_ns * h->tb.denom / h->tb.numer;
+    // A ring of at least 16 s of samples (power of two, 1024..1M).
+    uint64_t want = 16000000000ull / h->period_ns;
+    h->cap = 1024;
+    while (h->cap < want && h->cap < (1ull << 20)) h->cap <<= 1;
+    h->ring = (struct hb_sample *)hb_map(h->cap * sizeof(struct hb_sample), 0);
+    h->copy = (struct hb_sample *)hb_map(h->cap * sizeof(struct hb_sample), 0);
+    h->scratch = (uint32_t *)hb_map(h->cap * sizeof(uint32_t), 0);
+    h->r_page = hb_map(HB_PAGE, 1);
+    h->p_page = hb_map(HB_PAGE, 2);
+    h->m_page = hb_map(HB_PAGE, 3);
+    h->pool = hb_map(HB_POOL_PAGES * HB_PAGE, 4);
+    if (!h->ring || !h->copy || !h->scratch || !h->r_page || !h->p_page || !h->m_page || !h->pool) {
+        snprintf(err, errlen, "heartbeat: no memory of its own");
+        return 0;
+    }
+    // Resident before the first sample: R looks up a mapped page, P and M change a present one.
+    hb_sink += *(volatile char *)h->r_page;
+    *(volatile char *)h->p_page = 1;
+    *(volatile char *)h->m_page = 1;
+    h->kq = kqueue();
+    if (h->kq < 0) {
+        snprintf(err, errlen, "heartbeat: no kqueue");
+        return 0;
+    }
+    h->spin_ns = HB_SPIN_NS;
+    h->spin_abs = HB_SPIN_NS * h->tb.denom / h->tb.numer;
+    h->start_ns = hb_ns(h, mach_absolute_time());
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_set_qos_class_np(&attr, HB_QOS, 0);
+    int rc = pthread_create(&h->th, &attr, hb_loop, h);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
+        snprintf(err, errlen, "heartbeat: no thread (%d)", rc);
+        return 0;
+    }
+    h->port = pthread_mach_thread_np(h->th);
+    qos_class_t got = QOS_CLASS_UNSPECIFIED;
+    int rel = 0;
+    pthread_get_qos_class_np(h->th, &got, &rel);
+    h->qos_got = (int)got;
+    h->started = 1;
+    return 1;
+}
+// The probe thread's processor time so far (user + system, ns).
+static int hb_cpu_ns(const struct hb *h, uint64_t *ns)
+{
+    thread_basic_info_data_t bi;
+    mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
+    if (!h->started || thread_info(h->port, THREAD_BASIC_INFO, (thread_info_t)&bi, &c) != KERN_SUCCESS) return 0;
+    *ns = ((uint64_t)bi.user_time.seconds + (uint64_t)bi.system_time.seconds) * 1000000000ull
+        + ((uint64_t)bi.user_time.microseconds + (uint64_t)bi.system_time.microseconds) * 1000ull;
+    return 1;
+}
+// The k-th smallest of a[0..n) (0-based; reorders a).
+static uint32_t hb_select(uint32_t *a, int64_t n, int64_t k)
+{
+    int64_t lo = 0, hi = n - 1;
+    while (lo < hi) {
+        uint32_t pivot = a[lo + (hi - lo) / 2];
+        int64_t i = lo, j = hi;
+        while (i <= j) {
+            while (a[i] < pivot) i++;
+            while (a[j] > pivot) j--;
+            if (i <= j) {
+                uint32_t x = a[i];
+                a[i] = a[j];
+                a[j] = x;
+                i++;
+                j--;
+            }
+        }
+        if (k <= j) hi = j;
+        else if (k >= i) lo = i;
+        else return a[k];
+    }
+    return a[k];
+}
+// p99 by nearest rank: the ceil(0.99 n)-th smallest (for n < 100 that is the max).
+static inline int64_t hb_p99_rank(int64_t n) { return (99 * n + 99) / 100 - 1; }
+// Per leg the max and p99 of n samples, and the worst single sample: the
+// one that rose most above its own leg's minimum in these samples (so the
+// timers' slack in L, or S's 20 us, never wins by itself): its leg, ns, rise
+// and time. `scratch` has room for n. S counts only the wakes that spun
+// (`n_s`; S is 0 on the others).
+struct hb_stats {
+    uint64_t n, n_s, max[HB_LEGS], p99[HB_LEGS], worst_leg, worst_ns, worst_rise, worst_t;
+};
+static void hb_stats(const struct hb_sample *s, uint64_t n, uint32_t *scratch, struct hb_stats *o)
+{
+    int found = 0;
+    memset(o, 0, sizeof(*o));
+    o->n = n;
+    for (int leg = 0; leg < HB_LEGS; leg++) {
+        uint32_t mx = 0, mn = UINT32_MAX;
+        uint64_t k = 0;
+        for (uint64_t i = 0; i < n; i++) {
+            uint32_t v = s[i].v[leg];
+            if (leg == HB_S && v == 0) continue;
+            scratch[k++] = v;
+            if (v > mx) mx = v;
+            if (v < mn) mn = v;
+        }
+        for (uint64_t i = 0; i < n && k; i++) {
+            uint32_t v = s[i].v[leg];
+            if (leg == HB_S && v == 0) continue;
+            if (!found || v - mn > o->worst_rise) {
+                found = 1;
+                o->worst_rise = v - mn;
+                o->worst_ns = v;
+                o->worst_leg = (uint64_t)leg;
+                o->worst_t = s[i].t;
+            }
+        }
+        if (leg == HB_S) o->n_s = k;
+        o->max[leg] = mx;
+        o->p99[leg] = k ? hb_select(scratch, (int64_t)k, hb_p99_rank((int64_t)k)) : 0;
+    }
+}
+// heartbeat: end
+
+// 21-23: the heartbeat probe (block above; gdk-gpu diag_heartbeat.rs).
+static struct hb heartbeat;
+// The take's last totals (for per-frame deltas) and the longest
+// currentAllocatedSize read (only the present calls the take).
+static uint64_t hb_last_dropped, hb_last_overruns, hb_last_errors;
+static _Atomic uint64_t hb_gcur_max_ns;
+struct heartbeat_start_args {
+    u64 period_us, ok, cap, spin_ns, spin_every, qos_asked, qos_got, page, pool_pages, translated;
+    char err[128];
+};
+static NTSTATUS heartbeat_start(void *p)
+{
+    struct heartbeat_start_args *a = p;
+    a->ok = (u64)hb_start(&heartbeat, a->period_us, a->err, sizeof(a->err));
+    a->cap = heartbeat.cap;
+    a->spin_ns = heartbeat.spin_ns;
+    a->spin_every = HB_SPIN_EVERY;
+    a->qos_asked = HB_QOS;
+    a->qos_got = (u64)heartbeat.qos_got;
+    a->page = HB_PAGE;
+    a->pool_pages = HB_POOL_PAGES;
+    int translated = 0;
+    size_t tl = sizeof(translated);
+    if (sysctlbyname("sysctl.proc_translated", &translated, &tl, NULL, 0) != 0) translated = 0;
+    a->translated = (u64)translated;
+    return 0;
+}
+// The samples since the last take (a frame; `n_s` of them with S): per leg
+// max and p99 (ns), the worst single sample (hb_stats: leg, ns, its rise
+// above its leg's minimum, wall-clock ns, ns before this call), the ring's
+// drops, overruns and errors since the last take, and
+// MTLDevice.currentAllocatedSize with the time its read took.
+struct heartbeat_take_args {
+    u64 ok, n, n_s, max[HB_LEGS], p99[HB_LEGS], worst_leg, worst_ns, worst_rise, worst_wall_ns, worst_ago_ns;
+    u64 dropped, overruns, errors, gcur, gcur_ns;
+};
+static NTSTATUS heartbeat_take(void *p)
+{
+    struct heartbeat_take_args *a = p;
+    memset(a, 0, sizeof(*a));
+    if (!heartbeat.started) return 0;
+    struct hb_stats st;
+    uint64_t n = hb_drain(&heartbeat, heartbeat.copy);
+    hb_stats(heartbeat.copy, n, heartbeat.scratch, &st);
+    a->n = n;
+    a->n_s = st.n_s;
+    for (int leg = 0; leg < HB_LEGS; leg++) {
+        a->max[leg] = st.max[leg];
+        a->p99[leg] = st.p99[leg];
+    }
+    uint64_t mono = hb_ns(&heartbeat, mach_absolute_time());
+    uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
+    if (n) {
+        a->worst_leg = st.worst_leg;
+        a->worst_ns = st.worst_ns;
+        a->worst_rise = st.worst_rise;
+        a->worst_ago_ns = mono > st.worst_t ? mono - st.worst_t : 0;
+        a->worst_wall_ns = wall - a->worst_ago_ns;
+    }
+    uint64_t d = atomic_load_explicit(&heartbeat.dropped, memory_order_relaxed);
+    uint64_t o = atomic_load_explicit(&heartbeat.overruns, memory_order_relaxed);
+    uint64_t e = atomic_load_explicit(&heartbeat.errors, memory_order_relaxed);
+    a->dropped = d - hb_last_dropped;
+    a->overruns = o - hb_last_overruns;
+    a->errors = e - hb_last_errors;
+    hb_last_dropped = d;
+    hb_last_overruns = o;
+    hb_last_errors = e;
+    if (device) {
+        uint64_t g0 = mach_absolute_time();
+        a->gcur = (u64)device.currentAllocatedSize;
+        a->gcur_ns = hb_ns(&heartbeat, mach_absolute_time() - g0);
+        if (a->gcur_ns > atomic_load_explicit(&hb_gcur_max_ns, memory_order_relaxed))
+            atomic_store_explicit(&hb_gcur_max_ns, a->gcur_ns, memory_order_relaxed);
+    }
+    a->ok = 1;
+    return 0;
+}
+// The probe's own cost so far: its thread's processor time, how long it has
+// run, samples taken and drained, drops, overruns, errors, pool remaps and
+// the longest, the longest currentAllocatedSize read. Any thread may call it.
+struct heartbeat_cost_args {
+    u64 ok, cpu_ns, run_ns, samples, drained, dropped, overruns, errors, recycles, recycle_max_ns, gcur_max_ns;
+};
+static NTSTATUS heartbeat_cost(void *p)
+{
+    struct heartbeat_cost_args *a = p;
+    memset(a, 0, sizeof(*a));
+    if (!heartbeat.started || !hb_cpu_ns(&heartbeat, &a->cpu_ns)) return 0;
+    a->run_ns = hb_ns(&heartbeat, mach_absolute_time()) - heartbeat.start_ns;
+    a->samples = atomic_load_explicit(&heartbeat.head, memory_order_acquire);
+    a->drained = atomic_load_explicit(&heartbeat.tail, memory_order_relaxed);
+    a->dropped = atomic_load_explicit(&heartbeat.dropped, memory_order_relaxed);
+    a->overruns = atomic_load_explicit(&heartbeat.overruns, memory_order_relaxed);
+    a->errors = atomic_load_explicit(&heartbeat.errors, memory_order_relaxed);
+    a->recycles = atomic_load_explicit(&heartbeat.recycles, memory_order_relaxed);
+    a->recycle_max_ns = atomic_load_explicit(&heartbeat.recycle_max, memory_order_relaxed);
+    a->gcur_max_ns = atomic_load_explicit(&hb_gcur_max_ns, memory_order_relaxed);
+    a->ok = 1;
+    return 0;
+}
+
+// acct: begin (plain C: tools/macos/tests/acct.sh compiles this block alone)
+// MACBOX_DIAG_ACCT=1, default off: the bridge half of the
+// memory account (gdk-gpu diag_acct.rs calls these; before that nothing here
+// runs or allocates). Every read is of this process only, in process, with
+// no lock the layer, Wine or Metal takes:
+//   acct_led_read   the task's ledger balances (bytes), by NAME from xnu's
+//                   per-task ledger template through ledger(2) (libsystem
+//                   export `ledger`, SYS_ledger 373, not in the SDK headers:
+//                   LEDGER_INFO 0 gives the entry count, LEDGER_TEMPLATE_INFO
+//                   2 the names, LEDGER_ENTRY_INFO 1 the balances); the only
+//                   source of iokit_mapped, alternate_accounting, page_table
+//                   and wired_mem for one task. A name this kernel lacks
+//                   reads -1. phys_footprint is the sum (acct.sh checks it):
+//                     internal + internal_compressed + iokit_mapped
+//                     - alternate_accounting - alternate_accounting_compressed
+//                     + purgeable_nonvolatile(+_compress) + page_table
+//                     + network_nonvolatile, media_footprint,
+//                       graphics_footprint, neural_footprint (+ compressed)
+//   acct_vm_read    task_info(TASK_VM_INFO) (mach/task_info.h struct
+//                   task_vm_info, rev 7 on the macOS 27 SDK): the public
+//                   copy of most of the same, plus resident and device
+//   acct_ru_read    proc_pid_rusage(getpid(), RUSAGE_INFO_V6): wired,
+//                   resident, footprint, lifetime max footprint,
+//                   pageins, disk bytes read/written
+//   acct_mz_read    malloc_get_all_zones + malloc_zone_statistics: every
+//                   malloc zone of the macOS side (Metal, the frameworks,
+//                   Wine's unix side, this library): name, in use,
+//                   allocated, blocks
+//   acct_walk       mach_vm_region_recurse over the whole map (the cost
+//                   grows with the region count: own switch and timer on
+//                   the PE side): per VM tag (mach/vm_statistics.h
+//                   VM_MEMORY_*), virtual, resident, dirty and swapped
+//                   (compressed) bytes and regions
+#include <dlfcn.h>
+#include <libproc.h>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_page_size.h>
+#include <malloc/malloc.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+    AL_FOOT, AL_INT, AL_INTC, AL_EXT, AL_REUS, AL_IOKIT, AL_ALT, AL_ALTC, AL_PT, AL_WIRED,
+    AL_PHYS, AL_PNV, AL_PNVC, AL_PV, AL_PVC, AL_NETNV, AL_NETNVC, AL_MEDF, AL_MEDFC, AL_GFXF,
+    AL_GFXFC, AL_GFXNF, AL_GFXNFC, AL_NEUF, AL_NEUFC, AL_CONCL, AL_TAGST, AL_TAGSTC, AL_TKM, AL_SWAPIN,
+    AL_N
+};
+// In AL_* order; the PE side (diag_acct.rs ACCT_LED_NAMES) has the same list.
+static const char *const acct_led_names[AL_N] = {
+    "phys_footprint", "internal", "internal_compressed", "external", "reusable",
+    "iokit_mapped", "alternate_accounting", "alternate_accounting_compressed", "page_table", "wired_mem",
+    "phys_mem", "purgeable_nonvolatile", "purgeable_nonvolatile_compress", "purgeable_volatile",
+    "purgeable_volatile_compress", "network_nonvolatile", "network_nonvolatile_compressed",
+    "media_footprint", "media_footprint_compressed", "graphics_footprint",
+    "graphics_footprint_compressed", "graphics_nofootprint", "graphics_nofootprint_compressed",
+    "neural_footprint", "neural_footprint_compressed", "conclave_mem", "tag_storage",
+    "tag_storage_compressed", "tkm_private", "swapins",
+};
+struct acct_ledger_template { char name[32], group[32], units[32]; };
+struct acct_ledger_entry { int64_t balance, credit, debit, limit, refill_period, last_refill; };
+struct acct_ledger_info { char name[32]; int64_t id, entries; };
+typedef int (*acct_ledger_fn)(int, void *, void *, void *);
+// Names resolved once (acct_led_init); `entries` is the scratch the
+// balances are read into (the kernel's entry count, at most 256).
+struct acct_led {
+    int ready;              // 1 ready, -1 failed (never retried)
+    acct_ledger_fn call;
+    int64_t n;
+    int idx[AL_N];          // template index per AL_*, -1: not on this kernel
+    struct acct_ledger_entry *entries;
+};
+static int acct_led_init(struct acct_led *l)
+{
+    if (l->ready) return l->ready > 0;
+    l->ready = -1;
+    l->call = (acct_ledger_fn)dlsym(RTLD_DEFAULT, "ledger");
+    if (!l->call) return 0;
+    struct acct_ledger_info li;
+    memset(&li, 0, sizeof(li));
+    if (l->call(0, (void *)(intptr_t)getpid(), &li, NULL) != 0 || li.entries <= 0 || li.entries > 256) return 0;
+    struct acct_ledger_template *t = calloc((size_t)li.entries, sizeof(*t));
+    l->entries = calloc((size_t)li.entries, sizeof(*l->entries));
+    if (!t || !l->entries) { free(t); return 0; }
+    int64_t n = li.entries;
+    if (l->call(2, t, &n, NULL) != 0 || n <= 0 || n > li.entries) { free(t); return 0; }
+    l->n = n;
+    for (int k = 0; k < AL_N; k++) {
+        l->idx[k] = -1;
+        for (int64_t i = 0; i < n; i++)
+            if (strncmp(t[i].name, acct_led_names[k], sizeof(t[i].name)) == 0) { l->idx[k] = (int)i; break; }
+    }
+    free(t);
+    l->ready = 1;
+    return 1;
+}
+// Balances in AL_* order (bytes; -1 for a name this kernel lacks).
+static int acct_led_read(struct acct_led *l, int64_t out[AL_N])
+{
+    for (int k = 0; k < AL_N; k++) out[k] = -1;
+    if (!acct_led_init(l)) return 0;
+    int64_t n = l->n;
+    if (l->call(1, (void *)(intptr_t)getpid(), l->entries, &n) != 0 || n <= 0) return 0;
+    for (int k = 0; k < AL_N; k++)
+        if (l->idx[k] >= 0 && l->idx[k] < n) out[k] = l->entries[l->idx[k]].balance;
+    return 1;
+}
+
+// task_info(TASK_VM_INFO) words, in this order (bytes; AV_REV is the count
+// the kernel filled, in natural_t).
+enum {
+    AV_FOOT, AV_RES, AV_RES_PEAK, AV_DEVICE, AV_INT, AV_EXT, AV_REUS, AV_PV_PMAP, AV_PV_RES,
+    AV_COMP, AV_COMP_LIFE, AV_FOOT_PEAK, AV_PNV, AV_PNVC, AV_PV, AV_PVC, AV_GFXF, AV_GFXFC,
+    AV_GFXNF, AV_MEDF, AV_NEUF, AV_NETNV, AV_VIRT, AV_REGIONS, AV_REV, AV_N
+};
+static int acct_vm_read(uint64_t out[AV_N])
+{
+    task_vm_info_data_t v;
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    memset(&v, 0, sizeof(v));
+    memset(out, 0, sizeof(uint64_t) * AV_N);
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &n) != KERN_SUCCESS) return 0;
+    out[AV_FOOT] = v.phys_footprint;
+    out[AV_RES] = v.resident_size;
+    out[AV_RES_PEAK] = v.resident_size_peak;
+    out[AV_DEVICE] = v.device;
+    out[AV_INT] = v.internal;
+    out[AV_EXT] = v.external;
+    out[AV_REUS] = v.reusable;
+    out[AV_PV_PMAP] = v.purgeable_volatile_pmap;
+    out[AV_PV_RES] = v.purgeable_volatile_resident;
+    out[AV_COMP] = v.compressed;
+    out[AV_COMP_LIFE] = v.compressed_lifetime;
+    // rev 3 fields read 0 on an older kernel (n says how far it filled).
+    out[AV_FOOT_PEAK] = (uint64_t)v.ledger_phys_footprint_peak;
+    out[AV_PNV] = (uint64_t)v.ledger_purgeable_nonvolatile;
+    out[AV_PNVC] = (uint64_t)v.ledger_purgeable_novolatile_compressed;
+    out[AV_PV] = (uint64_t)v.ledger_purgeable_volatile;
+    out[AV_PVC] = (uint64_t)v.ledger_purgeable_volatile_compressed;
+    out[AV_GFXF] = (uint64_t)v.ledger_tag_graphics_footprint;
+    out[AV_GFXFC] = (uint64_t)v.ledger_tag_graphics_footprint_compressed;
+    out[AV_GFXNF] = (uint64_t)v.ledger_tag_graphics_nofootprint;
+    out[AV_MEDF] = (uint64_t)v.ledger_tag_media_footprint;
+    out[AV_NEUF] = (uint64_t)v.ledger_tag_neural_footprint;
+    out[AV_NETNV] = (uint64_t)v.ledger_tag_network_nonvolatile;
+    out[AV_VIRT] = v.virtual_size;
+    out[AV_REGIONS] = (uint64_t)(uint32_t)v.region_count;
+    out[AV_REV] = n;
+    return 1;
+}
+
+// proc_pid_rusage(pid, RUSAGE_INFO_V6) words, in this order (bytes; pageins
+// a count). `pid` 0: this process.
+enum { AR_WIRED, AR_RES, AR_FOOT, AR_FOOT_LIFE_MAX, AR_PAGEINS, AR_READ, AR_WRITTEN, AR_N };
+static int acct_ru_read(int pid, uint64_t out[AR_N])
+{
+    struct rusage_info_v6 r;
+    memset(out, 0, sizeof(uint64_t) * AR_N);
+    if (proc_pid_rusage(pid ? pid : getpid(), RUSAGE_INFO_V6, (rusage_info_t *)&r) != 0) return 0;
+    out[AR_WIRED] = r.ri_wired_size;
+    out[AR_RES] = r.ri_resident_size;
+    out[AR_FOOT] = r.ri_phys_footprint;
+    out[AR_FOOT_LIFE_MAX] = r.ri_lifetime_max_phys_footprint;
+    out[AR_PAGEINS] = r.ri_pageins;
+    out[AR_READ] = r.ri_diskio_bytesread;
+    out[AR_WRITTEN] = r.ri_diskio_byteswritten;
+    return 1;
+}
+
+// Every malloc zone of the process: name (truncated to 23 bytes), bytes in
+// use, bytes allocated (held from the system), blocks in use. Returns the
+// zone count (at most `cap` filled).
+#define ACCT_MZ_NAME 24
+struct acct_mz { char name[ACCT_MZ_NAME]; uint64_t in_use, allocated, blocks; };
+static unsigned acct_mz_read(struct acct_mz *out, unsigned cap)
+{
+    vm_address_t *zones = NULL;
+    unsigned count = 0;
+    if (malloc_get_all_zones(mach_task_self(), NULL, &zones, &count) != KERN_SUCCESS) return 0;
+    for (unsigned i = 0; i < count && i < cap; i++) {
+        malloc_zone_t *z = (malloc_zone_t *)zones[i];
+        malloc_statistics_t s;
+        memset(&s, 0, sizeof(s));
+        malloc_zone_statistics(z, &s);
+        const char *name = malloc_get_zone_name(z);
+        memset(out[i].name, 0, ACCT_MZ_NAME);
+        strncpy(out[i].name, name ? name : "?", ACCT_MZ_NAME - 1);
+        out[i].in_use = s.size_in_use;
+        out[i].allocated = s.size_allocated;
+        out[i].blocks = s.blocks_in_use;
+    }
+    return count;
+}
+
+// The whole map by VM tag (VM_MEMORY_*; 0 = untagged anonymous memory, as
+// Wine's own allocations and mmap without a tag): virtual, resident, dirty
+// and swapped (compressed or swapped out) bytes, regions; submaps (the
+// shared cache) are entered; `regions` the total and `max_call_ns` the
+// longest single call (each call holds the map's lock while it counts the
+// region's pages: the cost grows with the pages mapped, not only regions).
+#define ACCT_TAGS 256
+struct acct_tag { uint64_t virt, resident, dirty, swapped, regions; };
+static uint64_t acct_walk(struct acct_tag tags[ACCT_TAGS], uint64_t *regions, uint64_t *max_call_ns)
+{
+    memset(tags, 0, sizeof(struct acct_tag) * ACCT_TAGS);
+    // Region page counts are in this task's pages (4 KiB for an x86_64
+    // process under Rosetta, 16 KiB native arm64), not the host's.
+    uint64_t page = vm_page_size;
+    mach_vm_address_t addr = 0;
+    natural_t depth = 0;
+    uint64_t n = 0;
+    *max_call_ns = 0;
+    for (;;) {
+        mach_vm_size_t size = 0;
+        vm_region_submap_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        kern_return_t kr =
+            mach_vm_region_recurse(mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&info, &cnt);
+        uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+        if (took > *max_call_ns) *max_call_ns = took;
+        if (kr != KERN_SUCCESS) break;
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        struct acct_tag *t = &tags[info.user_tag & (ACCT_TAGS - 1)];
+        t->virt += size;
+        t->resident += (uint64_t)info.pages_resident * page;
+        t->dirty += (uint64_t)info.pages_dirtied * page;
+        t->swapped += (uint64_t)info.pages_swapped_out * page;
+        t->regions++;
+        n++;
+        addr += size;
+    }
+    *regions = n;
+    return n;
+}
+// acct: end
+
+// 24-25: the memory account (block above; gdk-gpu diag_acct.rs, only
+// with MACBOX_DIAG_ACCT=1). acct_read: the ledgers, task_vm_info, rusage, the
+// malloc zones (the first ACCT_MZ_OUT; mz_n says how many there are), this
+// library's object and shader-path counters (AM_*), each part's read time.
+#define ACCT_MZ_OUT 16
+enum {
+    AM_DEV, AM_RES_MAIN, AM_RES_MAIN_N, AM_RES_CHURN, AM_RES_CHURN_N, AM_IR_CACHE, AM_LIB_N, AM_LIB_BYTES,
+    AM_CONV_N, AM_CONV_BYTES, AM_ARCH_PENDING, AM_ARCH_ADDS, AM_ARCH_HITS, AM_ARCH_MISSES, AM_ARCH_WRITTEN,
+    AM_MFX, AM_CB_FLIGHT, AM_WRAP_N, AM_WRAP_B, AM_TH_N, AM_TH_B, AM_RH_N, AM_RH_B, AM_BH_N, AM_BH_B,
+    AM_STEX_N, AM_STEX_B, AM_SBUF_N, AM_SBUF_B, AM_N
+};
+struct acct_read_args {
+    u64 ok;                 // bit 0 ledger, 1 task_vm_info, 2 rusage, 3 zones, 4 Metal
+    u64 ns[5];              // each part's time, same order
+    int64_t led[AL_N];
+    u64 vm[AV_N];
+    u64 ru[AR_N];
+    u64 mz_n;
+    u64 mz[ACCT_MZ_OUT][3]; // in use, allocated, blocks
+    char mz_name[ACCT_MZ_OUT][ACCT_MZ_NAME];
+    u64 mtl[AM_N];
+    u64 made[AK_N], gone[AK_N];
+};
+_Static_assert(sizeof(struct acct_read_args) == 1728, "acct_read_args: diag_acct.rs / bridge.rs AcctReadArgs");
+static struct acct_led acct_ledger;
+static NTSTATUS acct_read(void *p)
+{
+    struct acct_read_args *a = p;
+    a->ok = 0;
+    u64 t = now_ns();
+    if (acct_led_read(&acct_ledger, a->led)) a->ok |= 1;
+    u64 t1 = now_ns();
+    a->ns[0] = t1 - t;
+    if (acct_vm_read(a->vm)) a->ok |= 2;
+    u64 t2 = now_ns();
+    a->ns[1] = t2 - t1;
+    if (acct_ru_read(0, a->ru)) a->ok |= 4;
+    u64 t3 = now_ns();
+    a->ns[2] = t3 - t2;
+    struct acct_mz mz[ACCT_MZ_OUT];
+    unsigned n = acct_mz_read(mz, ACCT_MZ_OUT);
+    a->mz_n = n;
+    for (unsigned i = 0; i < n && i < ACCT_MZ_OUT; i++) {
+        a->mz[i][0] = mz[i].in_use;
+        a->mz[i][1] = mz[i].allocated;
+        a->mz[i][2] = mz[i].blocks;
+        memcpy(a->mz_name[i], mz[i].name, ACCT_MZ_NAME);
+    }
+    if (n) a->ok |= 8;
+    u64 t4 = now_ns();
+    a->ns[3] = t4 - t3;
+    if (device) {
+        @autoreleasepool {
+            a->mtl[AM_DEV] = (u64)device.currentAllocatedSize;
+            os_unfair_lock_lock(&residency_lock);
+            if (residency) {
+                a->mtl[AM_RES_MAIN] = (u64)residency.allocatedSize;
+                a->mtl[AM_RES_MAIN_N] = (u64)residency.allocationCount;
+            }
+            if (residency_churn) {
+                a->mtl[AM_RES_CHURN] = (u64)residency_churn.allocatedSize;
+                a->mtl[AM_RES_CHURN_N] = (u64)residency_churn.allocationCount;
+            }
+            os_unfair_lock_unlock(&residency_lock);
+            os_unfair_lock_lock(&ir_cache_lock);
+            a->mtl[AM_IR_CACHE] = ir_cache ? (u64)ir_cache.count : 0;
+            os_unfair_lock_unlock(&ir_cache_lock);
+        }
+        a->mtl[AM_LIB_N] = atomic_load_explicit(&acct_lib_n, memory_order_relaxed);
+        a->mtl[AM_LIB_BYTES] = atomic_load_explicit(&acct_lib_bytes, memory_order_relaxed);
+        a->mtl[AM_CONV_N] = atomic_load_explicit(&acct_conv_n, memory_order_relaxed);
+        a->mtl[AM_CONV_BYTES] = atomic_load_explicit(&acct_conv_bytes, memory_order_relaxed);
+        a->mtl[AM_ARCH_PENDING] = atomic_load_explicit(&archive_pending, memory_order_relaxed);
+        a->mtl[AM_ARCH_ADDS] = atomic_load_explicit(&acct_arch_adds, memory_order_relaxed);
+        a->mtl[AM_ARCH_HITS] = atomic_load_explicit(&archive_hits, memory_order_relaxed);
+        a->mtl[AM_ARCH_MISSES] = atomic_load_explicit(&archive_misses, memory_order_relaxed);
+        a->mtl[AM_ARCH_WRITTEN] = atomic_load_explicit(&archive_shards_written, memory_order_relaxed);
+        a->mtl[AM_MFX] = atomic_load_explicit(&acct_mfx_made, memory_order_relaxed);
+        u64 done = completion_word ? atomic_load(completion_word) : 0;
+        u64 last = __atomic_load_n(&last_serial, __ATOMIC_RELAXED);
+        a->mtl[AM_CB_FLIGHT] = last > done ? last - done : 0;
+        a->mtl[AM_WRAP_N] = atomic_load(&res_wrap_cnt);
+        a->mtl[AM_WRAP_B] = atomic_load(&res_wrap_bytes);
+        a->mtl[AM_TH_N] = atomic_load(&res_th_cnt);
+        a->mtl[AM_TH_B] = atomic_load(&res_th_bytes);
+        a->mtl[AM_RH_N] = atomic_load(&res_rh_cnt);
+        a->mtl[AM_RH_B] = atomic_load(&res_rh_bytes);
+        a->mtl[AM_BH_N] = atomic_load(&res_bh_cnt);
+        a->mtl[AM_BH_B] = atomic_load(&res_bh_bytes);
+        a->mtl[AM_STEX_N] = atomic_load(&res_stex_cnt);
+        a->mtl[AM_STEX_B] = atomic_load(&res_stex_bytes);
+        a->mtl[AM_SBUF_N] = atomic_load(&res_sbuf_cnt);
+        a->mtl[AM_SBUF_B] = atomic_load(&res_sbuf_bytes);
+        for (int k = 0; k < AK_N; k++) {
+            a->made[k] = atomic_load_explicit(&acct_made[k], memory_order_relaxed);
+            a->gone[k] = atomic_load_explicit(&acct_gone[k], memory_order_relaxed);
+        }
+        a->ok |= 16;
+    }
+    a->ns[4] = now_ns() - t4;
+    return 0;
+}
+// The whole map by VM tag (acct_walk); `max_call_ns` the longest single
+// mach_vm_region_recurse. Slow (tens of ms to seconds): the PE side runs it
+// on a thread of its own, only with MACBOX_DIAG_ACCT_WALK_S.
+struct acct_walk_args {
+    u64 ok, ns, regions, max_call_ns;
+    u64 tag[ACCT_TAGS][5]; // virtual, resident, dirty, swapped, regions
+};
+_Static_assert(sizeof(struct acct_walk_args) == 10272, "acct_walk_args: bridge.rs AcctWalkArgs");
+static NTSTATUS acct_walk_entry(void *p)
+{
+    struct acct_walk_args *a = p;
+    static struct acct_tag tags[ACCT_TAGS];
+    static os_unfair_lock walk_lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&walk_lock);
+    u64 t = now_ns();
+    acct_walk(tags, &a->regions, &a->max_call_ns);
+    a->ns = now_ns() - t;
+    for (int i = 0; i < ACCT_TAGS; i++) {
+        a->tag[i][0] = tags[i].virt;
+        a->tag[i][1] = tags[i].resident;
+        a->tag[i][2] = tags[i].dirty;
+        a->tag[i][3] = tags[i].swapped;
+        a->tag[i][4] = tags[i].regions;
+    }
+    os_unfair_lock_unlock(&walk_lock);
+    a->ok = a->regions != 0;
+    return 0;
+}
+
 __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     init,
     nop,
@@ -6072,6 +8181,14 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     make_buffer_view,
     make_buffer,
     archive_stats,
+    set_thread_qos,
+    thread_cpu,
+    task_events,
+    heartbeat_start,
+    heartbeat_take,
+    heartbeat_cost,
+    acct_read,
+    acct_walk_entry,
 };
 OBJC
 codesign -s - -f "$so_tmp" 2>/dev/null

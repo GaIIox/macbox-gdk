@@ -573,7 +573,7 @@ impl Recording {
                 return Some(p);
             }
         }
-        let (p, is_single) = crate::metal::memory::translate_checked(va, len)?;
+        let (p, is_single) = crate::metal::memory::translate_checked_by(crate::metal::memory::Caller::List, va, len)?;
         if is_single && va != 0 && (p.left as u64) >= len && p.offset >= p.wrap_offset && p.gpu >= p.wrap_offset {
             let start = va - p.wrap_offset;
             let end = va + p.left as u64;
@@ -1480,7 +1480,7 @@ impl Recording {
                 if out_bytes == 0 {
                     continue;
                 }
-                let Some(buf) = m.new_buffer_unzeroed(out_bytes.next_multiple_of(65536)) else {
+                let Some(buf) = m.new_buffer_unzeroed_for(out_bytes.next_multiple_of(65536), crate::diag_acct::Purpose::Rect) else {
                     self.stage_args = stages;
                     return None;
                 };
@@ -1702,12 +1702,14 @@ fn list_uploads(this: This) -> Vec<Arc<super::Upload>> {
 }
 
 extern "system" fn close(this: This) -> crate::object::HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClose);
     let uploads = list_uploads(this);
     with_state(this, |r| r.close_with(uploads));
     crate::object::S_OK
 }
 
 extern "system" fn reset(this: This, _allocator: This, pipeline: This) -> crate::object::HRESULT {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListReset);
     // Drop the list's upload references; any segments already submitted retain
     // their own `Arc<Upload>` clones until the GPU finishes running them.
     // SAFETY: called from the list's own methods.
@@ -1786,6 +1788,7 @@ extern "system" fn stencil_ref(this: This, reference: u32) {
 }
 
 extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListBind);
     if heaps.is_null() {
         return;
     }
@@ -1807,6 +1810,7 @@ extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
 }
 
 fn set_root(this: This, compute: bool, slot: u32, root: Root) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListBind);
     with_state(this, |r| {
         let roots = &mut r.roots[usize::from(compute)];
         if roots.len() <= slot as usize {
@@ -1896,6 +1900,7 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
 }
 
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListTargets);
     let mut colors = Vec::with_capacity(count.min(8) as usize);
     for i in 0..count.min(8) as usize {
         let handle = if handles.is_null() {
@@ -1934,6 +1939,7 @@ impl Recording {
 }
 
 extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListDraw);
     super::count_draw();
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
@@ -1961,6 +1967,7 @@ extern "system" fn draw(this: This, vertices: u32, instances: u32, first: u32, f
 }
 
 extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first: u32, base: i32, first_instance: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListDraw);
     super::count_draw();
     with(this, |r| {
         if r.topology == RECTANGLE_LIST
@@ -2013,6 +2020,7 @@ extern "system" fn draw_indexed(this: This, indices: u32, instances: u32, first:
 }
 
 extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListDraw);
     super::count_draw();
     with(this, |r| {
         if let Some(p) = r.bind_draw().filter(|p| p.mesh) {
@@ -2035,6 +2043,7 @@ fn held_back(pipeline: This) -> bool {
 }
 
 pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2], output: [u32; 2]) -> bool {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListUpscale);
     if list.is_null() || !crate::resource::is_resource(src) || !crate::resource::is_resource(dst) {
         return false;
     }
@@ -2062,6 +2071,7 @@ pub(crate) fn spatial_upscale(list: This, src: This, dst: This, input: [u32; 2],
 }
 
 pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpscale) -> bool {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListUpscale);
     if list.is_null() || !crate::resource::is_resource(desc.color) || !crate::resource::is_resource(desc.output) {
         return false;
     }
@@ -2150,6 +2160,7 @@ pub(crate) fn temporal_upscale(list: This, desc: &crate::external::TemporalUpsca
 }
 
 fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListDispatch);
     with(this, |r| {
         if held_back(r.pipeline as This) {
             return;
@@ -2202,6 +2213,7 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListBarrier);
     let mut syncs: Vec<(Arc<MetalTexture>, bool)> = Vec::new();
     let mut touched: Vec<This> = Vec::new();
     let mut global_barrier = count == 0 || barriers.is_null();
@@ -2334,6 +2346,7 @@ extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
 }
 
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClear);
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
     // SAFETY: four floats.
     let colour = if color.is_null() { [0.0; 4] } else { unsafe { *color } };
@@ -2442,6 +2455,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
 }
 
 extern "system" fn clear_dsv(this: This, handle: u64, flags: u32, depth: f32, stencil: u8, count: u32, rects: *const super::Rect) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClear);
     let Some(record) = crate::descriptor::dsv_record(handle) else { return };
     // SAFETY: `count` rects when non-null.
     let rects = if count > 0 && !rects.is_null() { unsafe { std::slice::from_raw_parts(rects, count as usize) } } else { &[] };
@@ -2505,12 +2519,35 @@ extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, sr
     copy_memory(this, to as u64 + dst_offset, from as u64 + src_offset, len, 0);
 }
 
+/// mac: a `list.copy` call as a slow-step probe, noting the frame's
+/// longest copy with its kind and bytes (`crate::diag_step::copy_done`).
+struct CopyTimer {
+    t: Option<crate::diag_time::Probed>,
+    kind: u8,
+    bytes: u64,
+}
+
+impl CopyTimer {
+    fn new(kind: u8, bytes: u64) -> CopyTimer {
+        CopyTimer { t: Some(crate::diag_time::probed(crate::diag_time::Slot::ListCopy)), kind, bytes }
+    }
+}
+
+impl Drop for CopyTimer {
+    fn drop(&mut self) {
+        if let Some((start, end)) = self.t.take().and_then(|t| t.finish()) {
+            crate::diag_step::copy_done(end.saturating_sub(start), self.kind, self.bytes);
+        }
+    }
+}
+
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    let _t = CopyTimer::new(0, len);
     if len == 0 {
         return;
     }
     with(this, |r| {
-        let (to, from) = (crate::metal::memory::translate(dst, len), crate::metal::memory::translate(src, len));
+        let (to, from) = (crate::metal::memory::translate_by(crate::metal::memory::Caller::List, dst, len), crate::metal::memory::translate_by(crate::metal::memory::Caller::List, src, len));
         let (Some(to), Some(from)) = (to, from) else {
             return;
         };
@@ -2610,6 +2647,16 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
+            // mac (`MACBOX_DRAIN_BEFORE`, `crate::drain_before`; off: two cached loads): the
+            // command buffer is committed in front of this program's indirect dispatch, and with
+            // `MACBOX_DRAIN_BEFORE_LOG=1` the dispatch is counted under its program.
+            let title = self.pipeline as This;
+            if let Some(wait) = crate::drain_before::before(|| crate::pipeline::shader_hashes(title)) {
+                self.current.stream.drain(wait);
+            }
+            if crate::drain_before::logging() {
+                crate::drain_before::note_indirect(crate::pipeline::shader_hashes(title), counted.is_some());
+            }
             let what = Indirect::Dispatch { pipeline: p.handle, threads: p.threads, heaps, arguments: &arguments };
             self.current.stream.indirect(what, at, stride, max, counted, widest);
             fix_indirect(&mut self.current.stream);
@@ -2757,6 +2804,7 @@ impl Recording {
 }
 
 extern "system" fn execute_indirect(this: This, signature: This, max: u32, records: This, offset: u64, count: This, count_offset: u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListIndirect);
     super::count_draw();
     with(this, |r| {
         if !r.indirect(signature, max, records, offset, count, count_offset) {
@@ -2824,8 +2872,37 @@ impl Recording {
     /// memory, as before a draw reads it (bypassing the once-per-frame check
     /// so reused staging textures updated mid-frame are never copied stale).
     fn fresh(&mut self, t: &MetalTexture) {
+        // mac: a texture the drains left out (`MACBOX_TEX_SKIP_UNNAMED`)
+        // is uploaded here like any other (`refresh_now` does not ask for a
+        // slot): counted once, when this upload is its first (`forced=src`).
+        // A plain field read for a texture that does not follow.
+        let skipped = t.skipped_unuploaded();
         if let Some(staging) = t.refresh_now(crate::frame::current(), &mut self.current.stream) {
             self.current.staging.push(staging);
+        }
+        if skipped && !t.skipped_unuploaded() {
+            crate::follow_mip::forced(crate::follow_mip::Forced::Source);
+        }
+    }
+
+    /// mac: a copy or resolve destination that follows its latest
+    /// view with finer levels never uploaded (`MACBOX_TEX_FOLLOW_MIN`; a
+    /// plain field read for every other texture) gets every level uploaded
+    /// first, as [`Recording::fresh`] does for a source: the GPU writes
+    /// only part of it, and the rest must hold what the title wrote there,
+    /// as it does without the switch. So does one the drains left out and
+    /// never uploaded (`MACBOX_TEX_SKIP_UNNAMED`, `forced=dst`).
+    fn fresh_to(&mut self, t: &MetalTexture) {
+        if crate::metal::texture::trimmed(t) {
+            crate::follow_mip::add(crate::follow_mip::C::CopyTo, 1);
+            self.fresh(t);
+        } else if t.skipped_unuploaded() {
+            if let Some(staging) = t.refresh_now(crate::frame::current(), &mut self.current.stream) {
+                self.current.staging.push(staging);
+            }
+            if !t.skipped_unuploaded() {
+                crate::follow_mip::forced(crate::follow_mip::Forced::Dest);
+            }
         }
     }
 
@@ -2904,11 +2981,12 @@ impl Recording {
                     let row = u64::from(bw) * fe;
                     let image = row * u64::from(bh);
                     let bytes = (image * u64::from(src_size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed_for(bytes.next_multiple_of(1 << 16), crate::diag_acct::Purpose::Bounce)) else {
                         return false;
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.download(from.handle, level, slice, origin, src_size, buf.handle, 0, row, image);
@@ -2934,11 +3012,12 @@ impl Recording {
                     let row = u64::from(size[0]) * 4;
                     let image = row * u64::from(size[1]);
                     let bytes = (image * u64::from(size[2])) as usize;
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(bytes.next_multiple_of(1 << 16))) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed_for(bytes.next_multiple_of(1 << 16), crate::diag_acct::Purpose::Bounce)) else {
                         return false;
                     };
                     self.end_pass();
                     self.fresh(&from);
+                    self.fresh_to(&to);
                     self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                     self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                     let s = &mut self.current.stream;
@@ -2981,6 +3060,7 @@ impl Recording {
                 };
                 self.end_pass();
                 self.fresh(&from);
+                self.fresh_to(&to);
                 self.use_depth_twin(&from, crate::metal::texture::DEPTH, false);
                 self.use_depth_twin(&to, crate::metal::texture::DEPTH, true);
                 let s = &mut self.current.stream;
@@ -3009,9 +3089,10 @@ impl Recording {
                 if !plain(&to) {
                     return false;
                 }
-                let place = crate::metal::memory::translate(base as u64 + offset, bytes);
+                let place = crate::metal::memory::translate_by(crate::metal::memory::Caller::List, base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(place.handle, place.offset, pitch, image, to.handle, level, slice, at, size);
@@ -3019,10 +3100,11 @@ impl Recording {
                     s.barrier();
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(alloc)) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed_for(alloc, crate::diag_acct::Purpose::Upload)) else {
                         return false;
                     };
                     self.end_pass();
+                    self.fresh_to(&to);
                     let s = &mut self.current.stream;
                     s.barrier();
                     s.upload(buf.handle, 0, pitch, image, to.handle, level, slice, at, size);
@@ -3051,7 +3133,7 @@ impl Recording {
                 if !plain(&from) {
                     return false;
                 }
-                let place = crate::metal::memory::translate(base as u64 + offset, bytes);
+                let place = crate::metal::memory::translate_by(crate::metal::memory::Caller::List, base as u64 + offset, bytes);
                 if let Some(place) = place.filter(|p| p.left as u64 >= bytes) {
                     self.end_pass();
                     self.fresh(&from);
@@ -3063,7 +3145,7 @@ impl Recording {
                     s.barrier();
                 } else {
                     let alloc = (bytes as usize).next_multiple_of(65536);
-                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed(alloc)) else {
+                    let Some(buf) = crate::metal::metal().and_then(|m| m.new_buffer_unzeroed_for(alloc, crate::diag_acct::Purpose::Readback)) else {
                         return false;
                     };
                     self.end_pass();
@@ -3136,6 +3218,7 @@ impl Recording {
         self.flush_clears_for(dst);
         self.end_pass();
         self.fresh(&from);
+        self.fresh_to(&to);
         to.gpu_wrote();
         self.note_texback(dst);
         let s = &mut self.current.stream;
@@ -3157,6 +3240,7 @@ extern "system" fn copy_texture_region(
     src: *const super::CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    let _t = CopyTimer::new(1, 0);
     // SAFETY: the title passes both locations (null tolerated) and a box or null.
     let (Some(dst), Some(src), b) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }, unsafe { source_box.as_ref() }.copied())
     else {
@@ -3186,6 +3270,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     match (crate::resource::buffer_bytes(dst), crate::resource::buffer_bytes(src)) {
         (Some((_, a)), Some((_, b))) => copy_buffer_region(this, dst, 0, src, 0, a.min(b)),
         _ => with(this, |r| {
+            let _t = CopyTimer::new(2, 0);
             if !r.copy_whole(dst, src) {
                 DROPPED[2].fetch_add(1, Ordering::Relaxed);
             }
@@ -3198,6 +3283,7 @@ extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32
 }
 
 extern "system" fn resolve(this: This, dst: This, dst_sub: u32, src: This, src_sub: u32, format: u32) {
+    let _t = CopyTimer::new(3, 0);
     with(this, |r| {
         if !r.resolve_subresource(dst, dst_sub, src, src_sub, format) {
             DROPPED[1].fetch_add(1, Ordering::Relaxed);
@@ -3234,6 +3320,7 @@ extern "system" fn clear_unordered_float(
 }
 
 fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, count: u32, rects: *const RECT) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClear);
     // SAFETY: four 32-bit values (null tolerated).
     let Some(&vals) = (unsafe { values.as_ref() }) else { return };
     // SAFETY: `count` rects when non-null.
@@ -3663,6 +3750,136 @@ mod tests {
         for &buffer in &rows {
             crate::metal::memory::unwrap(buffer_bytes(buffer).unwrap().0 as usize, 0);
         }
+    }
+
+    /// mac: `MACBOX_TEX_FOLLOW_MIN`: a copy into a level of a
+    /// texture that follows its views with finer levels never uploaded
+    /// uploads those first (`fresh_to`), so the levels the GPU does not
+    /// write hold what the title wrote there, as without the switch.
+    #[test]
+    fn follow_min_a_copy_into_a_trimmed_texture_uploads_its_other_levels_first() {
+        use crate::follow_mip::{self as fm, C, NONE};
+        use crate::metal::texture::{follow_slot, note_viewed_mip, test_changed, test_done, test_hashes, test_pass, trimmed};
+        let name = "follow_min_a_copy_into_a_trimmed_texture_uploads_its_other_levels_first";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let _serial = fm::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        fm::force(Some((true, 0)));
+        const RGBA8_UNORM: u32 = 28;
+        let a = test_texture(64, 64, RGBA8_UNORM, 1);
+        let b = crate::resource::test_texture_mips(64, 64, RGBA8_UNORM, 0, 4);
+        let (mem, desc) = texture_memory(b).expect("title memory");
+        let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+        // SAFETY: B's own memory, `size` bytes; nothing reads it yet.
+        for (i, x) in unsafe { std::slice::from_raw_parts_mut(mem.cast_mut(), size) }.iter_mut().enumerate() {
+            *x = ((i.wrapping_mul(29) ^ (i >> 3)) | 1) as u8;
+        }
+        let bt = crate::metal::texture::texture(b).expect("texture");
+        assert!(crate::metal::texture::follows(&bt));
+        note_viewed_mip(&bt, 3, crate::follow_mip::Path::Srv);
+        follow_slot(&bt, NONE, 3, crate::diag_uploads::via::OTHER);
+        assert_eq!(test_pass(&bt, 1), [3]);
+        assert!(trimmed(&bt), "mips 0-2 never uploaded");
+        let (copy_to, before) = (fm::get(C::CopyTo), test_hashes(&bt));
+        let mip3 = CopyLocation {
+            resource: b,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 3, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let mut r = Recording::default();
+        assert!(r.copy_region(&mip3, [0; 3], &CopyLocation::whole(a), Some([0, 0, 0, 8, 8, 1])));
+        assert_eq!(fm::get(C::CopyTo), copy_to + 1);
+        assert_eq!(test_changed(&bt, &before), [0, 1, 2], "mips 0-2 went up before the GPU wrote mip 3");
+        assert!(!trimmed(&bt), "GPU-written now");
+        r.close();
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        test_done(&bt);
+        fm::force(None);
+    }
+
+    /// mac: `MACBOX_TEX_SKIP_UNNAMED`: a texture the drains left out
+    /// (creation view, slot freed) and never uploaded, used as a copy
+    /// destination or a copy source, is uploaded first, every level
+    /// (`fresh_to` / `fresh`), so what the GPU does not write holds what
+    /// the title wrote and the copy reads the title's texels.
+    #[test]
+    fn skip_unnamed_copy_source_and_destination_of_a_skipped_texture_upload_it_first() {
+        use crate::follow_mip::{self as fm, C, NONE};
+        use crate::metal::texture::{add_slot, follow_slot, note_viewed_mip, refresh_untried, remove_slot, test_changed, test_done, test_hashes};
+        let name = "skip_unnamed_copy_source_and_destination_of_a_skipped_texture_upload_it_first";
+        let Some(m) = crate::metal::metal() else {
+            println!("SKIPPED {name}: no Metal bridge (MACBOX_METAL_DLL, WINEDLLPATH)");
+            return;
+        };
+        let _serial = fm::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        fm::force(Some((true, 0)));
+        fm::force_skip(Some(true));
+        const RGBA8_UNORM: u32 = 28;
+        let a = test_texture(64, 64, RGBA8_UNORM, 1);
+        // A 4-mip texture over memory holding no zero byte, its creation
+        // view's slot freed, left out by a mid-frame drain.
+        let skipped = |seed: usize| {
+            let res = crate::resource::test_texture_mips(64, 64, RGBA8_UNORM, 0, 4);
+            let (mem, desc) = texture_memory(res).expect("title memory");
+            let size = crate::resource::texture_layout(&desc).expect("layout").planes[0].layout.size as usize;
+            // SAFETY: the texture's own memory, `size` bytes; nothing reads it yet.
+            for (i, x) in unsafe { std::slice::from_raw_parts_mut(mem.cast_mut(), size) }.iter_mut().enumerate() {
+                *x = ((i.wrapping_mul(29 + seed) ^ (i >> 3)) | 1) as u8;
+            }
+            let t = crate::metal::texture::texture(res).expect("texture");
+            assert!(crate::metal::texture::follows(&t));
+            note_viewed_mip(&t, 0, crate::follow_mip::Path::Srv);
+            follow_slot(&t, NONE, 0, crate::diag_uploads::via::OTHER);
+            assert!(add_slot(&t));
+            follow_slot(&t, 0, NONE, crate::diag_uploads::via::OTHER);
+            remove_slot(&t);
+            drop(refresh_untried(1 << 42, &mut crate::metal::Stream::default()));
+            assert!(t.skipped_unuploaded(), "left out by the drain");
+            assert!(test_hashes(&t).iter().all(|&h| h == 0));
+            (res, t)
+        };
+        let (b, bt) = skipped(0);
+        let (s, st) = skipped(7);
+        let (dst, src, found) = (fm::get(C::ForcedDst), fm::get(C::ForcedSrc), fm::get(C::FoundCopy));
+        let mut r = Recording::default();
+        // Into B's mip 3 from A.
+        let mip3 = CopyLocation {
+            resource: b,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 3, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let before = test_hashes(&bt);
+        assert!(r.copy_region(&mip3, [0; 3], &CopyLocation::whole(a), Some([0, 0, 0, 8, 8, 1])));
+        assert_eq!(fm::get(C::ForcedDst), dst + 1);
+        assert_eq!(test_changed(&bt, &before), [0, 1, 2, 3], "every level went up before the GPU wrote mip 3");
+        // From S's mip 0 into A.
+        let mip0 = CopyLocation {
+            resource: s,
+            kind: 0,
+            footprint: PlacedFootprint { offset: 0, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 },
+        };
+        let before = test_hashes(&st);
+        assert!(r.copy_region(&CopyLocation::whole(a), [0; 3], &mip0, None));
+        assert_eq!(fm::get(C::ForcedSrc), src + 1);
+        assert_eq!(test_changed(&st, &before), [0, 1, 2, 3], "the source went up before the copy read it");
+        assert!(!bt.skipped_unuploaded() && !st.skipped_unuploaded());
+        assert_eq!(fm::get(C::FoundCopy), found, "no GPU write met one never uploaded");
+        r.close();
+        for segment in &r.done {
+            let serial = m.submit_words(segment.stream.words()).expect("the stream decodes");
+            assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial, "the GPU did not finish");
+        }
+        assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+        test_done(&bt);
+        test_done(&st);
+        fm::force_skip(None);
+        fm::force(None);
     }
 
     #[cfg(macbox_dxc_metal)]

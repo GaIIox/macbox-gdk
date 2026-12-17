@@ -776,7 +776,7 @@ impl Drop for MetalBack {
                 free.push((self.alloc_bytes, self.buffer, self.data));
             } else {
                 drop(free);
-                crate::metal::memory::bury(self.buffer);
+                crate::metal::memory::bury_as(self.buffer, crate::metal::memory::Kind::Buffer, self.alloc_bytes as u64);
             }
         }
     }
@@ -838,7 +838,7 @@ pub(crate) fn record_metal(
             (h, c)
         } else {
             drop(free);
-            let b = m.new_buffer_unzeroed(alloc_bytes)?;
+            let b = m.new_buffer_unzeroed_for(alloc_bytes, crate::diag_acct::Purpose::Texback)?;
             (b.handle, b.cpu)
         }
     };

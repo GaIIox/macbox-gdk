@@ -57,11 +57,52 @@ mod copystat;
 mod depth_touch;
 pub mod descriptor;
 pub mod device;
+// mac: stopwatch timers of the diagnostic build (`MACBOX_METAL_STATS=1`).
+pub mod diag_time;
+// mac: the gap tracker of the diagnostic build (`MACBOX_DIAG_GAPS`), with
+// the timers.
+pub mod diag_gap;
+// mac: the event trace of the diagnostic build (`MACBOX_DIAG_TRACE=<file>`).
+pub mod diag_trace;
+// mac: the DirectStorage request log (`MACBOX_DIAG_DS_REQUESTS=<file>`).
+pub mod diag_ds;
+// mac: slow-step lines with phases (`MACBOX_DIAG_STEPS`) and BUILDING's
+// histograms (`MACBOX_DIAG_BUILDING_HIST`), with the timers.
+pub mod diag_step;
+// mac: map and unmap calls by title call site and kind, with the timers.
+pub mod diag_maps;
+// mac: whether the title asks XMemGetWorkingSetStatistics and what it is told.
+pub mod diag_xmem;
+// mac: the memory account (`MACBOX_DIAG_ACCT=1`, default off); its
+// counters are always kept (gdk-hle feeds some).
+pub mod diag_acct;
+// mac: the per-texture upload record (`MACBOX_DIAG_UPLOAD_LOG`, with
+// `MACBOX_DIAG_UPLOAD_PROBES`).
+mod diag_uploads;
+// mac: residency commits, the release queue, the translate slow path
+// and the machine's memory per frame and per 5 s (always on, cheap).
+#[cfg(any(windows, test))]
+mod diag_mem;
+// mac: the heartbeat probe (`MACBOX_DIAG_HEARTBEAT=1`, default off).
+#[cfg(any(windows, test))]
+mod diag_heartbeat;
+// mac: per-frame caps on releases and evictions (switches, default off).
+#[cfg(any(windows, test))]
+mod mem_caps;
+// mac: `MACBOX_BVH_ADDRESS` (default off): the ray-tracing structure's
+// address on Metal; its counters.
+mod bvh_address;
+// mac: `MACBOX_TEX_FOLLOW_MIN`, uploads and write watches that follow
+// a texture's latest view; its rules are plain functions, tested everywhere.
+mod follow_mip;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;
 // mac: `MACBOX_MASK_COUNT=1`, log only.
 mod mask_count;
+// mac: `MACBOX_DRAIN_BEFORE` (default off): the command buffer is committed
+// before named compute programs' indirect dispatches; and its log helper.
+mod drain_before;
 // mac: typed views outside every GPU wrap; plain std, so its tests run everywhere.
 mod unwrapped_views;
 // mac: `MACBOX_RENDER_SIZE_LOG=1`, log only; plain std, so its tests run
@@ -350,6 +391,14 @@ pub fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 
 #[cfg(windows)]
 pub use gdk_pipeline::make_dir;
+
+/// Promotes the calling macOS thread to `QOS_CLASS_USER_INTERACTIVE` (and
+/// optionally Mach real-time `THREAD_TIME_CONSTRAINT_POLICY`) via the Metal
+/// Unix bridge so real-time audio threads stay on performance cores.
+#[cfg(windows)]
+pub fn promote_current_thread_qos(realtime: bool) -> (bool, i32, i64, i64) {
+    metal::bridge::promote_current_thread_qos(realtime)
+}
 
 #[cfg(test)]
 mod read_file_tests {

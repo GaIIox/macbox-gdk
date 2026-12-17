@@ -105,6 +105,8 @@ pub fn run(
     let image = gdk_loader::load(&prepared, &images)?;
     drop(prepared);
     gdk_hle::runtime::set_main_image(image.base());
+    // mac: the title image for the XMem call-site counts (gdk_gpu::diag_maps).
+    gdk_gpu::diag_maps::set_image(image.base() as u64, u64::from(image.info().size_of_image));
     gdk_hle::runtime::set_image_path(image.base(), exe);
     println!(
         "mapped at      {:#x} (preferred {:#x})",
@@ -159,6 +161,19 @@ pub fn run(
         let (n, refused) =
             gdk_loader::wide::patch(image.base() as u64, std::path::Path::new(&list));
         println!("wide stores    {n} split into 128-bit halves ({refused} refused)");
+    }
+    // mac: log-only observation hooks into the title's code from a spec file
+    // (`MACBOX_TITLE_HOOKS=<log>`, `MACBOX_TITLE_HOOKS_SPEC=<spec>`,
+    // gdk_loader::title_hooks). Off by default: the image is not touched.
+    // Here, after every other code patch and before any title code runs
+    // (`spawn_main` below), so no thread can be inside a patched prologue.
+    #[cfg(windows)]
+    if let Some(line) = gdk_loader::title_hooks::install_from_env(
+        image.base() as u64,
+        u64::from(image.info().size_of_image),
+        gdk_gpu::diag_ds::present_frame,
+    ) {
+        println!("title hooks    {line}");
     }
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()

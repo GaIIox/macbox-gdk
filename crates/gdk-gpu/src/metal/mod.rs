@@ -7,7 +7,7 @@
 //! zero-copy via `MTLResidencySet` / shared `MTLHeap`s, and command lists
 //! stream directly into Metal command buffers and `CAMetalLayer`.
 
-mod bridge;
+pub(crate) mod bridge;
 pub(crate) mod format;
 pub(crate) mod memory;
 pub(crate) mod pages;
@@ -111,6 +111,7 @@ fn make() -> Result<Metal, String> {
         return Err(bridge::text(&init.err));
     }
     WORKING_SET.store(init.working_set, Ordering::Relaxed);
+    bridge::ABI_OK.store(true, Ordering::Release);
     crate::nmt_tex::init();
     // The cost of one call into the library, for the rule of one call per
     // submission, present or batch and never one per draw.
@@ -132,6 +133,10 @@ fn make() -> Result<Metal, String> {
     crate::pipeline::note_skips();
     crate::pipeline::no_depth_write::note();
     crate::texback::announce();
+    // the heartbeat probe, only with MACBOX_DIAG_HEARTBEAT=1.
+    crate::diag_heartbeat::start();
+    // the memory account, only with MACBOX_DIAG_ACCT=1.
+    crate::diag_acct::start();
     Ok(Metal { bridge, presenting: Mutex::new(Presenting::default()) })
 }
 
@@ -202,6 +207,7 @@ impl Metal {
     /// Wraps `len` bytes of our memory at `va` (both page-aligned) as a Metal
     /// buffer, with no copy; resident until released.
     pub(crate) fn wrap(&self, va: *const u8, len: usize) -> Option<Wrapped> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeWrap);
         let mut a = WrapArgs { va: va as u64, len: len as u64, ..Default::default() };
         // SAFETY: the entry's struct; the memory is the caller's to share.
         unsafe { self.bridge.call(Call::Wrap, &mut a) };
@@ -209,21 +215,39 @@ impl Metal {
     }
 
     /// Allocates a shared, untracked Metal buffer of `len` zeroed bytes,
-    /// resident until released (directly or via its owning heap).
+    /// resident until released (directly or via its owning heap). Tests;
+    /// the layer names a purpose ([`Metal::new_buffer_for`]).
+    #[cfg(test)]
     pub(crate) fn new_buffer(&self, len: usize) -> Option<SharedBuffer> {
-        self.new_buffer_with_flags(len, 0)
+        self.new_buffer_with_flags(len, 0, crate::diag_acct::Purpose::Other)
     }
 
     /// Allocates a shared, untracked Metal buffer of `len` bytes without
     /// zero-filling reused heap memory (for callers that overwrite all bytes).
+    #[cfg(test)]
     pub(crate) fn new_buffer_unzeroed(&self, len: usize) -> Option<SharedBuffer> {
-        self.new_buffer_with_flags(len, 1)
+        self.new_buffer_with_flags(len, 1, crate::diag_acct::Purpose::Other)
     }
 
-    fn new_buffer_with_flags(&self, len: usize, flags: u64) -> Option<SharedBuffer> {
+    /// [`Metal::new_buffer`] counted under `purpose` (`crate::diag_acct`).
+    pub(crate) fn new_buffer_for(&self, len: usize, purpose: crate::diag_acct::Purpose) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 0, purpose)
+    }
+
+    /// [`Metal::new_buffer_unzeroed`] counted under `purpose` (`crate::diag_acct`).
+    pub(crate) fn new_buffer_unzeroed_for(&self, len: usize, purpose: crate::diag_acct::Purpose) -> Option<SharedBuffer> {
+        self.new_buffer_with_flags(len, 1, purpose)
+    }
+
+    fn new_buffer_with_flags(&self, len: usize, flags: u64, purpose: crate::diag_acct::Purpose) -> Option<SharedBuffer> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeNewBuffer);
         let mut a = NewBufferArgs { len: len as u64, flags, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::NewBuffer, &mut a) };
+        if a.ok != 0 && a.cpu != 0 {
+            // mac: by purpose (relaxed adds; the handle map only with MACBOX_DIAG_ACCT=1).
+            crate::diag_acct::buffer_made(purpose, len as u64, a.handle);
+        }
         (a.ok != 0 && a.cpu != 0).then_some(SharedBuffer {
             handle: a.handle,
             gpu: a.gpu,
@@ -233,6 +257,9 @@ impl Metal {
 
     /// Releases a handle the library handed out.
     pub(crate) fn release(&self, handle: Handle) {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeRelease);
+        // mac: one relaxed load without MACBOX_DIAG_ACCT=1.
+        crate::diag_acct::released(handle);
         let mut a = ReleaseArgs { handle };
         // SAFETY: the entry's struct; the handle is no longer used.
         unsafe { self.bridge.call(Call::Release, &mut a) };
@@ -241,6 +268,7 @@ impl Metal {
     /// A compute pipeline from a DXIL container that carries its root
     /// signature.
     pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgePipeline);
         let mut a = PipelineArgs {
             kind: 0,
             dxil: dxil.as_ptr() as u64,
@@ -271,6 +299,7 @@ impl Metal {
         targets: &RenderTargets,
         inputs: &[VertexInput],
     ) -> Result<RenderPipeline, String> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgePipeline);
         let mut input = [VertexInput::default(); 16];
         for (to, from) in input.iter_mut().zip(inputs) {
             *to = *from;
@@ -330,6 +359,11 @@ impl Metal {
         // SAFETY: the entry's struct; the stream and its argument bytes
         // outlive the call (the library copies arguments as it encodes).
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        // mac: the call's parts (`sw.batch.commit.*`; inside the caller's probe, if any).
+        bridge::add_phases(&bridge::SUBMIT_PHASES, &a.ph);
+        if a.drains != 0 {
+            crate::drain_before::note_bridge(a.drains, a.drain_empty, a.drain_ns);
+        }
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
@@ -340,6 +374,11 @@ impl Metal {
         // SAFETY: the entry's struct; the words and the argument bytes they
         // point at outlive the call.
         unsafe { self.bridge.call(Call::Submit, &mut a) };
+        // mac: the call's parts (`sw.batch.commit.*`; inside the caller's probe, if any).
+        bridge::add_phases(&bridge::SUBMIT_PHASES, &a.ph);
+        if a.drains != 0 {
+            crate::drain_before::note_bridge(a.drains, a.drain_empty, a.drain_ns);
+        }
         if a.ok == 0 { Err(a.bad) } else { Ok(a.serial) }
     }
 
@@ -364,6 +403,7 @@ impl Metal {
 
     /// A texture, resident until released.
     pub(crate) fn texture(&self, mut desc: TextureArgs) -> Option<Object> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeTexture);
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::Texture, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
@@ -375,6 +415,7 @@ impl Metal {
     /// (`bytes` each) over buffer `buffer` from byte `offset` (16-byte
     /// aligned).
     pub(crate) fn buffer_view(&self, buffer: Handle, offset: u64, width: u64, format: u64, bytes: u64) -> Option<Object> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeView);
         let mut a = bridge::BufferViewArgs { buffer, offset, width, format, bytes_per_texel: bytes, ..Default::default() };
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::BufferView, &mut a) };
@@ -382,6 +423,7 @@ impl Metal {
     }
 
     pub(crate) fn texture_view(&self, mut desc: ViewArgs) -> Option<Object> {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgeView);
         // SAFETY: the entry's struct.
         unsafe { self.bridge.call(Call::View, &mut desc) };
         (desc.ok != 0).then_some(Object { handle: desc.handle, resource_id: desc.resource_id })
@@ -434,6 +476,7 @@ struct Presenting {
     failures: u32,
     /// Since the last report: frames, CPU in our call, and the first frame's time.
     frames: u64,
+    fast_verify_frames: u64,
     cpu_ns: u64,
     since: Option<Instant>,
     size: (u64, u64),
@@ -442,6 +485,48 @@ struct Presenting {
     last: Option<Instant>,
     sums: [u64; 9],
     report_ns: u64,
+    /// mac: the upload pass's and the evictions' counters at the last
+    /// present, for the long-frame line's `up=` and `evict=` (`up`: `None`
+    /// before the first, read as zeros).
+    up: Option<[u64; crate::diag_time::UPLOAD_COUNTS]>,
+    evict: [u64; crate::diag_time::EVICT_COUNTS],
+    /// mac: the `MACBOX_TEX_FOLLOW_MIN` counters at the last present
+    /// (`fol=`, `crate::follow_mip`).
+    fol: Option<[u64; crate::follow_mip::COUNTS]>,
+    /// mac: the diag timers as read at the last present and at the last
+    /// 5-second line (`crate::diag_time`).
+    timers_frame: crate::diag_time::Snap,
+    timers_window: crate::diag_time::Snap,
+    /// mac: the gap tracker's reader and the timers' clock at the last
+    /// present (`crate::diag_gap`).
+    gaps: crate::diag_gap::Reader,
+    last_ticks: u64,
+    /// mac: slow steps, BUILDING's histograms, map counts, VM
+    /// counters (`crate::diag_step`, `crate::diag_maps`).
+    steps_report: crate::diag_step::Report,
+    /// mac: the memory side's counters at the last present and at
+    /// the last 5-second line (`crate::diag_mem`).
+    mem: MemDiag,
+    /// mac: the heartbeat probe's reader (`crate::diag_heartbeat`).
+    hb: crate::diag_heartbeat::Consumer,
+    /// mac: the memory account's first line (`crate::diag_acct`).
+    acct: crate::diag_acct::Window,
+}
+
+/// mac: what [`crate::diag_mem`]'s fields are taken against.
+#[derive(Default)]
+struct MemDiag {
+    /// The VM counters and the machine's pages at the last present (read
+    /// every present with `MACBOX_METAL_STATS`) and at the last 5-second line.
+    vm_frame: Option<[u64; crate::diag_step::VM]>,
+    vm_window: Option<[u64; crate::diag_step::VM]>,
+    res: crate::diag_mem::ResWindow,
+    reap_frame: crate::diag_mem::Reap,
+    reap_window: crate::diag_mem::Reap,
+    ts_frame: [[u64; crate::diag_mem::TS_WORDS]; crate::diag_mem::TS_CALLERS],
+    ts_window: [[u64; crate::diag_mem::TS_WORDS]; crate::diag_mem::TS_CALLERS],
+    /// Whether the drawable's size changed during the run (warned once).
+    drawable_warned: bool,
 }
 
 /// A frame longer than this is written on its own line (`MACBOX_METAL_STATS`).
@@ -465,6 +550,34 @@ static FRAME_NS: AtomicU64 = AtomicU64::new(0);
 static HAS_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static LAYER_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static LAST_WINDOW_RECT: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+
+
+/// mac: runs `job` on the diagnostics' report thread (here if there is none),
+/// in the order sent.
+fn report_later(job: Box<dyn FnOnce() + Send>) {
+    type Job = Box<dyn FnOnce() + Send>;
+    static TX: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Job>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("macbox diag report".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match tx {
+        Some(tx) => {
+            if let Err(e) = tx.send(job) {
+                (e.0)();
+            }
+        }
+        None => job(),
+    }
+}
 
 impl Metal {
     /// Whether the window's Metal layer has already been attached.
@@ -505,47 +618,226 @@ impl Metal {
     /// Shows title frame `frame`, whose shown plane is `size` (width,
     /// height) when known, in MacBox's window.
     pub(crate) fn present(&self, frame: u64, size: Option<(u32, u32)>, texture: Handle, overlay: Handle, refit: bool) {
-        let mut p = self.presenting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut p = crate::diag_time::lock(&self.presenting, crate::diag_time::Slot::LockPresenting);
         if p.window.is_none() && !self.find_layer(&mut p, size) {
             return;
         }
         HAS_LAYER.store(true, Ordering::Release);
-        let mut args = PresentArgs { frame, refit: u64::from(refit), texture, overlay, ..Default::default() };
+        let mut args = PresentArgs {
+            frame,
+            refit: u64::from(refit),
+            texture,
+            overlay,
+            held: memory::held_outside_bridge(),
+            ..Default::default()
+        };
         args.hud = u64::from(crate::controls::hud());
         args.cap_hz = u64::from(crate::controls::frame_cap().unwrap_or(0));
         args.wait_ms = crate::controls::compile_wait().millis().unwrap_or(u64::MAX);
         args.sharpness = crate::controls::sharpness_percent().map_or(u64::MAX, u64::from);
         args.lift = u64::from(crate::controls::shadow_lift());
         args.original = u64::from(crate::controls::original());
-        // SAFETY: the entry's struct.
-        unsafe { self.bridge.call(Call::Present, &mut args) };
+        {
+            let _t = crate::diag_time::probed(crate::diag_time::Slot::PresentBridge);
+            // SAFETY: the entry's struct.
+            unsafe { self.bridge.call(Call::Present, &mut args) };
+            // mac: the call's parts, inside its probe.
+            bridge::add_phases(&bridge::PRESENT_PHASES, &args.ph);
+        }
+        let _report = crate::diag_time::scope(crate::diag_time::Slot::PresentReport);
         let now = Instant::now();
+        // mac: the heartbeat probe's samples since the last present
+        // (`None`, one atomic load, without MACBOX_DIAG_HEARTBEAT=1).
+        let hb = crate::diag_heartbeat::take(&mut p.hb);
+        // mac: the request log's present frame (one relaxed store).
+        crate::diag_ds::presented(frame);
         let sums = frame_sums();
-        if let Some(last) = p.last.replace(now)
+        let last = p.last.replace(now);
+        // mac: the diag timers' deltas since the last present (every present,
+        // so a long frame's are its own).
+        let timers = crate::diag_time::on().then(|| crate::diag_time::take_frame(&mut p.timers_frame));
+        // mac: the frame's map counts, histograms, VM counters and
+        // slow steps; the slow steps' lines go to the report thread now.
+        let mut steps_report = crate::diag_time::on().then(|| p.steps_report.frame(crate::diag_time::ns_per_tick()));
+        if let Some(m) = steps_report.as_mut()
+            && !m.slow.is_empty()
+        {
+            let slow = std::mem::take(&mut m.slow);
+            let shown = slow.len().min(crate::diag_step::lines_per_frame());
+            p.steps_report.shown(shown, slow.len() - shown);
+            let (n, npt) = (slow.len(), crate::diag_time::ns_per_tick());
+            m.slow_n = n;
+            report_later(Box::new(move || {
+                crate::diag_step::write_lines(frame, &slow, npt);
+            }));
+        }
+        // mac: the upload and eviction counters' deltas, likewise.
+        let counts = queue::stats_timing_on().then(|| {
+            let (up, evict) = (texture::upload_sums(), memory::evict_sums());
+            // The frame's new textures' leads (taken at every present).
+            (up, p.up.replace(up).unwrap_or([0; crate::diag_time::UPLOAD_COUNTS]), evict, std::mem::replace(&mut p.evict, evict), texture::take_leads())
+        });
+        // mac: `fol=`'s counters, likewise (`fol=off` without the switch).
+        let fol = queue::stats_timing_on().then(|| {
+            let now = crate::follow_mip::sums();
+            (now, p.fol.replace(now).unwrap_or([0; crate::follow_mip::COUNTS]))
+        });
+        // mac: the gap tracker's records since the last present, and the
+        // gaps that ended in this frame (every present, so the
+        // 5-second sums see them all).
+        let ticks = crate::diag_time::now();
+        // mac: the event trace (`MACBOX_DIAG_TRACE`): the present, and the
+        // bridge's calls of 1 ms or more since the last one, their end put on
+        // the timers' clock through the bridge's clock now.
+        if crate::diag_trace::on() && ticks != 0 {
+            use crate::diag_trace::{Ev, at, put};
+            at(ticks, Ev::Present, 0, frame, 0);
+            // The frame's totals per slot (what fell below the thresholds
+            // is calls minus records).
+            if let Some(t) = &timers {
+                t.trace_aggregates(ticks);
+            }
+            let npt = crate::diag_time::ns_per_tick();
+            for &[kind, end_ns, len_ns, darwin] in &args.slow[..(args.slow_n as usize).min(bridge::SLOW_OUT)] {
+                let back = (args.now_ns.saturating_sub(end_ns) as f64 / npt) as u64;
+                put(ticks.saturating_sub(back), 0, Ev::BridgeSlow, kind as u16, len_ns, darwin);
+            }
+        }
+        // mac: the memory side's per-frame counters (every present,
+        // so a long frame's are its own): the VM counters and the machine's
+        // pages (one bridge call), the residency commits the present handed
+        // out, `reap` and the translate slow path (relaxed loads).
+        let drawable = if args.ok != 0 { (args.width, args.height) } else { p.size };
+        if args.ok != 0 && p.size != (0, 0) && p.size != drawable && !p.mem.drawable_warned {
+            p.mem.drawable_warned = true;
+            tracing::warn!(
+                frame,
+                from = format_args!("{}x{}", p.size.0, p.size.1),
+                to = format_args!("{}x{}", drawable.0, drawable.1),
+                "metal: the drawable's size changed during the run (said once; every long-frame line has drawable=)"
+            );
+        }
+        let pend = (args.lazy[0], args.lazy[1]);
+        if args.res_ok != 0 {
+            memory::note_pending_removals(args.lazy[1]);
+            p.mem.res.note(&args.res_tot, args.res_n, &args.res, pend, &[args.lazy[2], args.lazy[3], args.lazy[4], args.lazy[5]]);
+        }
+        let mem_frame = queue::stats_timing_on().then(|| {
+            let (vm, host) = match bridge::task_events_host() {
+                Some((v, h)) => {
+                    let text = p.mem.vm_frame.map(|b| crate::diag_step::vm_text(&v, &b)).unwrap_or_default();
+                    p.mem.vm_frame = Some(v);
+                    (text, crate::diag_mem::host_text(&h))
+                }
+                None => Default::default(),
+            };
+            let res = if args.res_ok != 0 { crate::diag_mem::res_frame_text(args.res_n, &args.res, pend) } else { String::new() };
+            let reap = memory::reap_counts(false);
+            let reap0 = std::mem::replace(&mut p.mem.reap_frame, reap);
+            let ts = memory::tslow_counts();
+            let ts0 = std::mem::replace(&mut p.mem.ts_frame, ts);
+            (vm, host, res, (reap, reap0), (ts, ts0))
+        });
+        let from = p.last_ticks;
+        let gaps = (crate::diag_time::gaps_on() && from != 0)
+            .then(|| p.gaps.scan(from, ticks, crate::diag_time::ns_per_tick()));
+        p.last_ticks = ticks;
+        // mac: `MACBOX_PROFILE` stall capture: a long frame's window goes to
+        // the sampler (one atomic load without it; the fields only for a
+        // frame it takes).
+        if let Some(last) = last {
+            crate::profile::stall(last, now, frame, || {
+                let d = |i: usize| sums[i].saturating_sub(p.sums[i]) as f64;
+                format!(
+                    "present_ms={:.1} report_ms={:.1} submit_idle_ms={:.1} upload_ms={:.1} sync_ms={:.1} reap_ms={:.1} \
+                     resolve_ms={:.1} complete_ms={:.1} guard_waits_ms={:.1} protection_ms={:.1} exceptions={} {}",
+                    args.cpu_ns as f64 / 1e6,
+                    p.report_ns as f64 / 1e6,
+                    d(0) / 1e6,
+                    d(1) / 1e6,
+                    d(2) / 1e6,
+                    d(3) / 1e6,
+                    d(4) / 1e6,
+                    d(5) / 1e6,
+                    d(6) / 1e3,
+                    d(7) / 1e3,
+                    d(8),
+                    timers.as_ref().map(|t| t.text(1.0)).unwrap_or_default()
+                )
+            });
+        }
+        if let Some(last) = last
             && now - last > LONG_FRAME
             && queue::stats_timing_on()
         {
-            let d = |i: usize| sums[i].saturating_sub(p.sums[i]) as f64;
-            tracing::info!(
-                frame,
-                frame_ms = format_args!("{:.0}", (now - last).as_secs_f64() * 1e3),
-                present_ms = format_args!("{:.1}", args.cpu_ns as f64 / 1e6),
-                report_ms = format_args!("{:.1}", p.report_ns as f64 / 1e6),
-                submit_idle_ms = format_args!("{:.1}", d(0) / 1e6),
-                upload_ms = format_args!("{:.1}", d(1) / 1e6),
-                sync_ms = format_args!("{:.1}", d(2) / 1e6),
-                reap_ms = format_args!("{:.1}", d(3) / 1e6),
-                resolve_ms = format_args!("{:.1}", d(4) / 1e6),
-                complete_ms = format_args!("{:.1}", d(5) / 1e6),
-                guard_waits_ms = format_args!("{:.1}", d(6) / 1e3),
-                protection_ms = format_args!("{:.1}", d(7) / 1e3),
-                exceptions = d(8),
-                "metal long frame"
-            );
+            // mac: the line is made and written on the report thread: naming
+            // the gaps' threads and images asks the Wine server, and after a
+            // very long frame that (or the write) took 350-450 ms here, which
+            // read as a second long frame.
+            let ns_per_tick = crate::diag_time::ns_per_tick();
+            let d: [f64; 9] = std::array::from_fn(|i| sums[i].saturating_sub(p.sums[i]) as f64);
+            let frame_ms = (now - last).as_secs_f64() * 1e3;
+            let (present_ns, report_ns) = (args.cpu_ns, p.report_ns);
+            let timers = timers.as_ref().map(|t| t.text(1.0)).unwrap_or_default();
+            let bridge = bridge::calls_text(&args.calls, 1.0);
+            let (maps, bhist, slow, vm, copymax, verify) = steps_report
+                .take()
+                .map_or_else(Default::default, |m| (m.maps, m.bhist, m.slow_n.to_string(), m.vm, m.copymax, m.verify));
+            // mac: `vm=` every long frame now (the slow steps' own when on).
+            let (vm_mem, host, res, reap, ts) = mem_frame.unwrap_or_default();
+            let vm = if vm.is_empty() { vm_mem } else { vm };
+            report_later(Box::new(move || {
+                let hb = hb.map(|f| f.text());
+                let reap = crate::diag_mem::reap_text(&reap.0, &reap.1, ns_per_tick);
+                let tslow = crate::diag_mem::tslow_text(&ts.0, &ts.1);
+                let gaps = match &gaps {
+                    Some(top) => crate::diag_gap::text_shared(top, ns_per_tick),
+                    None => String::new(),
+                };
+                let (up, evict) = counts.map_or_else(Default::default, |(up, up0, evict, evict0, lead)| {
+                    (crate::diag_time::upload_text(&up, &up0, lead.as_deref()), crate::diag_time::evict_text(&evict, &evict0))
+                });
+                let fol = fol.map_or_else(String::new, |(now, before)| crate::follow_mip::text(&now, &before, crate::follow_mip::on()));
+                tracing::info!(
+                    frame,
+                    frame_ms = format_args!("{frame_ms:.0}"),
+                    present_ms = format_args!("{:.1}", present_ns as f64 / 1e6),
+                    report_ms = format_args!("{:.1}", report_ns as f64 / 1e6),
+                    submit_idle_ms = format_args!("{:.1}", d[0] / 1e6),
+                    upload_ms = format_args!("{:.1}", d[1] / 1e6),
+                    sync_ms = format_args!("{:.1}", d[2] / 1e6),
+                    reap_ms = format_args!("{:.1}", d[3] / 1e6),
+                    resolve_ms = format_args!("{:.1}", d[4] / 1e6),
+                    complete_ms = format_args!("{:.1}", d[5] / 1e6),
+                    guard_waits_ms = format_args!("{:.1}", d[6] / 1e3),
+                    protection_ms = format_args!("{:.1}", d[7] / 1e3),
+                    exceptions = d[8],
+                    timers = %timers,
+                    up = %up,
+                    evict = %evict,
+                    fol = %fol,
+                    bridge = %bridge,
+                    gaps = %gaps,
+                    maps = %maps,
+                    bhist = %bhist,
+                    slow = %slow,
+                    vm = %vm,
+                    copymax = %copymax,
+                    verify = %verify,
+                    drawable = format_args!("{}x{}", drawable.0, drawable.1),
+                    res = %res,
+                    reap = %reap,
+                    tslow = %tslow,
+                    host = %host,
+                    hb = hb.as_ref().map(tracing::field::display),
+                    "metal long frame"
+                );
+            }));
         }
         (p.sums, p.report_ns) = (sums, 0);
         let since = *p.since.get_or_insert(now);
         p.frames += 1;
+        p.fast_verify_frames += u64::from(texture::advance_verify_mode(now));
         p.cpu_ns += args.cpu_ns;
         if args.ok != 0 {
             p.size = (args.width, args.height);
@@ -557,11 +849,39 @@ impl Metal {
             FRAME_NS.store((seconds * 1e9 / frames) as u64, Ordering::Relaxed);
             let gpu_ms = GPU_NS.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let upload_ms = queue::take_upload_ns() as f64 / 1e6 / frames;
+            let (placed_sweeps, placed_sweep_ns) = crate::descriptor::metal::take_placed_sweeps();
+            let (zero_page_hits, clean_plan_skips) = texture::take_verify_hits();
             let (bytes, wraps, ..) = memory::counts();
             crate::descriptor::reports::log(frames);
             crate::texback::log(frames);
             crate::nmt_pages::log(frames);
             crate::hot_pages::log(frames);
+            // mac: the DirectStorage request log's tail (nothing when off).
+            crate::diag_ds::flush_due();
+            // mac: the window's memory side: the machine now and its
+            // VM counters over the window (one bridge call), the residency
+            // commits by path, `reap`'s sums and peaks, the translate slow path.
+            let (host, vm) = match bridge::task_events_host() {
+                Some((v, h)) => {
+                    let vm = p.mem.vm_window.map(|b| crate::diag_step::vm_text(&v, &b)).unwrap_or_default();
+                    p.mem.vm_window = Some(v);
+                    (crate::diag_mem::host_text(&h), vm)
+                }
+                None => Default::default(),
+            };
+            let res = p.mem.res.take_text();
+            let reap = memory::reap_counts(true);
+            let reap_text = crate::diag_mem::reap_text(&reap, &p.mem.reap_window, crate::diag_time::ns_per_tick());
+            p.mem.reap_window = reap;
+            let ts = memory::tslow_counts();
+            let tslow = crate::diag_mem::tslow_text(&ts, &p.mem.ts_window);
+            p.mem.ts_window = ts;
+            let hb = crate::diag_heartbeat::window_text(&mut p.hb);
+            // mac: `bvh=[...]` only with `MACBOX_BVH_ADDRESS=1` (`crate::bvh_address`).
+            let bvh = crate::bvh_address::window_text();
+            // mac: `drain=[...]` only with `MACBOX_DRAIN_BEFORE` set (`crate::drain_before`).
+            let drain = crate::drain_before::window_text(frames);
+            crate::drain_before::log(frames);
             tracing::info!(
                 frame,
                 fps = format_args!("{:.2}", frames / seconds),
@@ -574,6 +894,12 @@ impl Metal {
                 wraps,
                 stale_binds = texture::take_stale_binds(),
                 late_entries = crate::descriptor::metal::take_late_writes(),
+                placed_sweeps,
+                placed_sweep_ms = format_args!("{:.3}", placed_sweep_ns as f64 / 1e6 / frames),
+                verify_frames = p.frames,
+                fast_verify_frames = p.fast_verify_frames,
+                zero_page_hits,
+                clean_plan_skips,
                 outside_wraps = crate::unwrapped_views::take(),
                 pipelines = ?crate::pipeline::metal::made(),
                 refused = ?crate::pipeline::metal::refused(),
@@ -581,8 +907,21 @@ impl Metal {
                 skipped = crate::pipeline::take_pending_skips(),
                 gpu_errors = self.errors(),
                 completed = self.completed(),
+                host = %host,
+                vm = %vm,
+                res = %res,
+                reap = %reap_text,
+                tslow = %tslow,
+                xmem = %crate::diag_xmem::window_text(),
+                hb = hb.as_ref().map(tracing::field::display),
+                bvh = bvh.as_ref().map(tracing::field::display),
+                drain = drain.as_ref().map(tracing::field::display),
                 "metal frame summary"
             );
+            // mac: the memory account (nothing without MACBOX_DIAG_ACCT=1).
+            if let Some(acct) = crate::diag_acct::line(&mut p.acct) {
+                tracing::info!(frame, "memory account: {acct}");
+            }
             if std::env::var_os("MACBOX_METAL_STATS").is_some_and(|v| v != "0") {
                 tracing::info!(
                     frame,
@@ -595,11 +934,35 @@ impl Metal {
                     frame,
                     sync = %crate::descriptor::take_metal_sync_stats(frames),
                     up = %texture::take_upload_stats(frames),
+                    fol = %crate::follow_mip::take_window_text(),
                     watch = %crate::watch::frame_line(frames),
                     "metal cpu breakdown"
                 );
+                if crate::diag_time::on() {
+                    // Per frame: ms(n=calls,max=the window's longest call in ms).
+                    let timers = crate::diag_time::take_window(&mut p.timers_window).per_frame(frames);
+                    let clock = crate::diag_time::clock_text();
+                    // mac: the gap tracker's sums over the window (and its
+                    // thresholds from the longer clock base).
+                    crate::diag_time::retune();
+                    let gaps = if crate::diag_time::gaps_on() {
+                        p.gaps.window_text()
+                    } else {
+                        String::new()
+                    };
+                    // mac: the view table's size (the host path's `log_views`
+                    // walks it; this does not).
+                    tracing::info!(frame, views = %crate::descriptor::views_summary(frames), "metal view table");
+                    let trace = crate::diag_trace::stats_text();
+                    // mac: the window's BCPack requests and decoded bytes.
+                    let ds = crate::diag_ds::window_text();
+                    // mac: `maps=[...]` (window totals), and with their switches `bhist=`, `slow=`, `vm=`.
+                    let steps_report = p.steps_report.window_text(crate::diag_time::ns_per_tick());
+                    tracing::info!(frame, frames = p.frames, clock = %clock, timers = %timers, gaps = %gaps, trace = %trace, ds = %ds, steps = %steps_report, "metal diag timers");
+                }
             }
             (p.frames, p.cpu_ns, p.since) = (0, 0, Some(now));
+            p.fast_verify_frames = 0;
             (p.sums, p.report_ns) = (frame_sums(), now.elapsed().as_nanos() as u64);
         }
     }

@@ -258,7 +258,7 @@ fn neighbours_in(map: &BTreeMap<usize, Wrap>, va: usize) -> (Option<Neighbour>, 
 /// offset in it, the GPU address, and its page-table id; memory no wrap
 /// holds, our scratch. Pins the wrap if called inside [`collecting`].
 pub(crate) fn resolve(va: u64, len: u64) -> (super::Handle, u64, u64, u64, Option<u32>) {
-    match translate(va, len) {
+    match translate_by(Caller::Resolve, va, len) {
         Some(p) => (p.handle, p.offset, p.wrap_offset, p.gpu, p.id),
         None => super::pages::scratch().map_or((0, 0, 0, 0, None), |(handle, gpu)| (handle, 0, 0, gpu, None)),
     }
@@ -611,48 +611,159 @@ fn select_evictable_spans(
     out
 }
 
+/// mac: candidates and evictions so far, of the texture eviction (0, 1) and
+/// of the span eviction (2, 3), for the long-frame line's `evict=`
+/// (counted with the timers on); the texture pass's details
+/// (`crate::diag_time::EVICT_COUNTS`).
+static EVICTED: [AtomicU64; crate::diag_time::EVICT_COUNTS] = [const { AtomicU64::new(0) }; crate::diag_time::EVICT_COUNTS];
+
+/// mac: counts an eviction that had `candidates` and evicted `evicted`
+/// (`first`: 0 textures, 2 spans).
+pub(crate) fn note_evicted(first: usize, candidates: u64, evicted: u64) {
+    if crate::diag_time::on() {
+        EVICTED[first].fetch_add(candidates, Ordering::Relaxed);
+        EVICTED[first + 1].fetch_add(evicted, Ordering::Relaxed);
+    }
+}
+
+/// mac: a texture pass that dropped `bytes` (`est_bytes`) in
+/// `trk` textures still write-watched, over the hard budget (`full`), with
+/// `live` and `unused` bytes before it (counted with the timers on).
+pub(crate) fn note_evict_pass(bytes: u64, full: bool, live: u64, unused: u64, trk: u64) {
+    if crate::diag_time::on() {
+        EVICTED[4].fetch_add(bytes, Ordering::Relaxed);
+        EVICTED[5].fetch_add(u64::from(full), Ordering::Relaxed);
+        EVICTED[6].store(live, Ordering::Relaxed);
+        EVICTED[7].store(unused, Ordering::Relaxed);
+        EVICTED[8].fetch_add(trk, Ordering::Relaxed);
+    }
+}
+
+/// mac: evicted textures the GPU had written (`gpu_written`,
+/// `written`), and textures made again at a recently evicted key (`gw`:
+/// the evicted one was GPU-written); `diag_time::EVICT_COUNTS`.
+pub(crate) fn note_evict_written(gpu_written: u64, written: u64) {
+    EVICTED[9].fetch_add(gpu_written, Ordering::Relaxed);
+    EVICTED[10].fetch_add(written, Ordering::Relaxed);
+}
+
+/// See [`note_evict_written`].
+pub(crate) fn note_remade(gw: bool) {
+    EVICTED[11].fetch_add(1, Ordering::Relaxed);
+    EVICTED[12].fetch_add(u64::from(gw), Ordering::Relaxed);
+}
+
+/// mac: the texture pass's two TEXTURES walks took `ticks` (timers on).
+pub(crate) fn note_evict_scan(ticks: u64) {
+    if ticks != 0 {
+        EVICTED[17].fetch_add(ticks, Ordering::Relaxed);
+        EVICTED[18].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// mac: candidates a capped pass left for the next frame's pass.
+pub(crate) fn note_evict_rest(left: u64) {
+    EVICTED[19].store(left, Ordering::Relaxed);
+}
+
+/// mac: a texture pass `MACBOX_EVICT_MAX_PER_PASS` cut short
+/// (`capped`), or one it let run whole past the safety margin.
+pub(crate) fn note_evict_cap(capped: bool, fallback: bool) {
+    EVICTED[15].fetch_add(u64::from(capped), Ordering::Relaxed);
+    EVICTED[16].fetch_add(u64::from(fallback), Ordering::Relaxed);
+}
+
+/// mac: [`EVICTED`] as it stands.
+pub(crate) fn evict_sums() -> [u64; crate::diag_time::EVICT_COUNTS] {
+    EVICTED.each_ref().map(|c| c.load(Ordering::Relaxed))
+}
+
 /// Evicts subsumed and cold owned spans that have no live descriptor-heap uses,
 /// keeping `MTLResidencySet` bounded during long streaming / driving sessions
 /// without ever invalidating active descriptor slots.
 fn evict_cold_spans(frame: u64) {
+    // mac: its steps as timer slots (`mem.evict_spans.*`): each lock's wait
+    // apart from its hold.
+    use crate::diag_time::{self as dt, Slot};
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemEvictSpans);
     const OWNED_BYTES_LIMIT: u64 = 64 << 20;
     const OWNED_COUNT_LIMIT: usize = 32;
-    const MAX_EVICT: usize = 256;
+    // mac: `MACBOX_EVICT_SPANS_MAX_PER_PASS` (unset: 256 as before).
+    let max_evict: usize = crate::mem_caps::caps().spans_max;
     let candidates = {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::MemEvictSpansSelect);
+        let asked = dt::now();
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
+        dt::since(Slot::MemEvictSpansSelectWait, asked);
         if spans.is_empty() {
             return;
         }
+        let snap_t = dt::scope(Slot::MemEvictSpansSelectSnap);
         let snap: Vec<(usize, usize, bool, u64)> = spans
             .iter()
             .map(|(&(s, l), w)| (s, l, w.owned, w.last_used.load(Ordering::Relaxed)))
             .collect();
+        drop(snap_t);
+        let _pick = dt::scope(Slot::MemEvictSpansSelectPick);
         let owned_cnt = snap.iter().filter(|x| x.2).count();
         let min_age = if owned_cnt > 256 { 90 } else { 180 };
-        select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, MAX_EVICT)
+        if max_evict == crate::mem_caps::SPANS_PER_PASS {
+            select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, max_evict)
+        } else {
+            // mac: every candidate, then this pass's `max_evict` of
+            // them from a cursor that moves on each pass, so a short pass does
+            // not check the same lowest-addressed (mostly live) spans forever.
+            static CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let all = select_evictable_spans(&snap, frame, min_age, OWNED_BYTES_LIMIT, OWNED_COUNT_LIMIT, usize::MAX);
+            crate::mem_caps::rotate(&all, CURSOR.fetch_add(max_evict, Ordering::Relaxed), max_evict)
+        }
     };
     if candidates.is_empty() {
         return;
     }
+    let n_candidates = candidates.len() as u64;
     let mut retired: Vec<Wrap> = Vec::new();
     let mut ids: Vec<u32> = Vec::new();
     let mut views: Vec<Handle> = Vec::new();
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::MemEvictSpansLocked);
         // Lock order: `BUILDING.write` -> `SPANS.write` -> `descriptor::metal`.
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let asked = dt::now();
+        let _building = crate::diag_time::write_held(&BUILDING, crate::diag_time::Slot::LockBuildingW, crate::diag_time::Slot::HoldBuildingW, crate::diag_time::Slot::HoldBuildingWEvict, crate::diag_time::locks::BUILDING_W);
+        dt::since(Slot::MemEvictSpansLockedBuildingWait, asked);
+        // mac: the BUILDING write hold, for `evict=`'s `bw=` (timers on;
+        // `_building` drops after this guard, so the hold's last steps are its).
+        struct HoldTicks(u64);
+        impl Drop for HoldTicks {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    EVICTED[13].fetch_add(crate::diag_time::now().saturating_sub(self.0), Ordering::Relaxed);
+                    EVICTED[14].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        let _hold_ticks = HoldTicks(dt::now());
+        let asked = dt::now();
         let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        dt::since(Slot::MemEvictSpansLockedSpansWait, asked);
+        let _hold = dt::scope(Slot::MemEvictSpansLockedHold);
         for key in candidates {
             let Some(w) = spans.get(&key) else { continue };
             let min_age = if w.owned { 4 } else { 30 };
             if frame.saturating_sub(w.last_used.load(Ordering::Relaxed)) < min_age {
                 continue;
             }
-            if crate::descriptor::metal::has_live_uses(w.wrap_id) {
+            let at = dt::now();
+            let live = crate::descriptor::metal::has_live_uses(w.wrap_id);
+            dt::since(Slot::MemEvictSpansLockedLiveUses, at);
+            if live {
                 continue;
             }
             if let Some(w) = spans.remove(&key) {
+                let at = dt::now();
                 views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                dt::since(Slot::MemEvictSpansLockedWrapGone, at);
                 if let Some(id) = w.id {
                     ids.push(id);
                 }
@@ -663,10 +774,13 @@ fn evict_cold_spans(frame: u64) {
             }
         }
         if !retired.is_empty() || !ids.is_empty() {
+            let _t = dt::scope(Slot::MemEvictSpansLockedMax);
             let new_max = spans.keys().map(|&(_, l)| l as u64).max().unwrap_or(0);
             SPAN_MAX.store(new_max, Ordering::Relaxed);
         }
     }
+    note_evicted(2, n_candidates, removed_wrap_ids.len() as u64);
+    let bury = crate::diag_time::scope(crate::diag_time::Slot::MemEvictSpansBury);
     note_removed_wraps(&removed_wrap_ids);
     for v in views {
         bury_view(v);
@@ -674,7 +788,9 @@ fn evict_cold_spans(frame: u64) {
     for w in &retired {
         bury_wrap(w);
     }
+    drop(bury);
     if !ids.is_empty() {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::MemEvictSpansUnmap);
         let token = super::queue::pending_token();
         if super::queue::token_finished(token) {
             let live: Vec<u32> = ids.into_iter().filter(|&id| super::pages::unmap_pair(id)).collect();
@@ -809,21 +925,64 @@ impl Drop for WrapCacheGuard {
 /// (else counted in [`crossings`], and the place in the first wrap given).
 /// When called inside [`collecting`], pins the returned wrap while holding
 /// `WRAPS`' read lock so a concurrent `unwrap` cannot bury it first.
+#[cfg(test)]
 pub(crate) fn translate(va: u64, len: u64) -> Option<Place> {
-    translate_checked(va, len).map(|(p, _)| p)
+    translate_checked_by(Caller::Other, va, len).map(|(p, _)| p)
 }
 
-/// Like [`translate`], also reporting whether the returned `Place` is a single
-/// contiguous wrap (safe to range-cache for smaller sub-ranges while
-/// `unmap_epoch` is unchanged) rather than a multi-wrap span.
-pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
+/// [`translate`] from caller class `caller` (the slow path's `tslow=` counts).
+pub(crate) fn translate_by(caller: Caller, va: u64, len: u64) -> Option<Place> {
+    translate_checked_by(caller, va, len).map(|(p, _)| p)
+}
+
+/// mac: who asks a translation (`tslow=`'s `by=`): list
+/// recording (`crate::list::metal`), descriptor writes
+/// (`crate::descriptor::metal`), the submit's resolve of recorded commands
+/// ([`resolve`]), the rest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Caller {
+    List = 0,
+    Desc = 1,
+    Resolve = 2,
+    // Only the tests' translations (`translate`) today.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Other = 3,
+}
+
+/// mac: the slow path's outcomes (`crate::diag_mem::TS_*`).
+const TS_ONE: usize = 0;
+const TS_SPAN: usize = 1;
+const TS_VSPAN: usize = 2;
+const TS_WRAP: usize = 3;
+const TS_RACE: usize = 4;
+const TS_CROSS: usize = 5;
+const TS_NONE: usize = 6;
+
+/// One caller class's slow-path counts, on a cache line of its own.
+#[repr(align(64))]
+struct TsRow([AtomicU64; crate::diag_mem::TS_WORDS]);
+static TSLOW: [TsRow; crate::diag_mem::TS_CALLERS] =
+    [const { TsRow([const { AtomicU64::new(0) }; crate::diag_mem::TS_WORDS]) }; crate::diag_mem::TS_CALLERS];
+
+/// mac: the slow path's counts now (`crate::diag_mem::tslow_text`).
+pub(crate) fn tslow_counts() -> [[u64; crate::diag_mem::TS_WORDS]; crate::diag_mem::TS_CALLERS] {
+    TSLOW.each_ref().map(|row| row.0.each_ref().map(|a| a.load(Ordering::Relaxed)))
+}
+
+/// Like [`translate`] (from caller class `caller`), also reporting whether
+/// the returned `Place` is a single contiguous wrap (safe to range-cache for
+/// smaller sub-ranges while `unmap_epoch` is unchanged) rather than a
+/// multi-wrap span.
+pub(crate) fn translate_checked_by(caller: Caller, va: u64, len: u64) -> Option<(Place, bool)> {
     if va == 0 {
         MISSES.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    let mut no_cache = false;
     if let Some((hit, is_single)) = WRAP_CACHE.with(|c| {
         let mut c = c.borrow_mut();
         if c.active == 0 {
+            no_cache = true;
             return None;
         }
         let end_need = va.checked_add(len.max(1))?;
@@ -848,28 +1007,38 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
         collect(hit.handle, hit.wrap_id);
         return Some((hit, is_single));
     }
-    let map = WRAPS.read().unwrap_or_else(|e| e.into_inner());
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemTranslateSlow);
+    let map = crate::diag_time::read(&WRAPS, crate::diag_time::Slot::LockWrapsR);
     let place = find(&map, va as usize);
     let mut is_single = true;
+    let mut how = TS_ONE;
     let found = match place {
-        Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize) {
+        Some(p) if (p.left as u64) < len => match span(&map, va as usize, len as usize, &mut how) {
             Some(span) => {
                 is_single = false;
                 Some(span)
             }
             None => {
+                how = TS_CROSS;
                 CROSSINGS.fetch_add(1, Ordering::Relaxed);
                 note_miss();
                 place
             }
         },
         None => {
+            how = TS_NONE;
             MISSES.fetch_add(1, Ordering::Relaxed);
             note_miss();
             None
         }
         other => other,
     };
+    // mac: one relaxed add (two with no cache open) on the caller's row.
+    let row = &TSLOW[caller as usize].0;
+    row[how].fetch_add(1, Ordering::Relaxed);
+    if no_cache {
+        row[crate::diag_mem::TS_NOCACHE].fetch_add(1, Ordering::Relaxed);
+    }
     if let Some(p) = found {
         collect(p.handle, p.wrap_id);
         if (p.left as u64) >= len && p.wrap_offset <= va && p.wrap_offset <= p.offset && p.wrap_offset <= p.gpu {
@@ -907,7 +1076,8 @@ pub(crate) fn translate_checked(va: u64, len: u64) -> Option<(Place, bool)> {
 /// A span holding `[va, va + len)`: one made already, else one made now
 /// over the run of adjacent wraps from the one holding `va` (`None` where a
 /// gap breaks the run, or Metal refuses it). Under `WRAPS`' lock (`map`).
-fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
+/// `how` gets which (`TS_SPAN`, `TS_VSPAN`, `TS_WRAP`, `TS_RACE`) when found.
+fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize, how: &mut usize) -> Option<Place> {
     let end = va.checked_add(len)?;
     let find_span = |spans: &BTreeMap<(usize, usize), Wrap>| -> Option<Place> {
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
@@ -931,6 +1101,7 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
     {
         let spans = SPANS.read().unwrap_or_else(|e| e.into_inner());
         if let Some(p) = find_span(&spans) {
+            *how = TS_SPAN;
             return Some(p);
         }
     }
@@ -1075,8 +1246,10 @@ fn span(map: &BTreeMap<usize, Wrap>, va: usize, len: usize) -> Option<Place> {
         if let Some((m, handle)) = new_handle {
             m.release(handle);
         }
+        *how = TS_RACE;
         return Some(p);
     }
+    *how = if new_handle.is_some() { TS_WRAP } else { TS_VSPAN };
     let offset = va - run_start;
     Some(Place {
         handle: w_handle,
@@ -1102,6 +1275,7 @@ fn has_overlap(map: &BTreeMap<usize, Wrap>, at: usize, len: usize) -> bool {
 /// `handle` (`gpu` is the slice's GPU address). No `newBufferWithBytesNoCopy`
 /// call and no residency-set mutation occur.
 pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usize, gpu: u64) {
+    let _t = crate::diag_time::probed(crate::diag_time::Slot::MemWrapSlice);
     if super::metal().is_none() || len == 0 || handle == 0 {
         return;
     }
@@ -1109,7 +1283,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
     // existing wrap, so it never needs `BUILDING.write()` (avoiding stalling
     // descriptor-heap sync and `queue::pump` during streaming bursts).
     {
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut map = crate::diag_time::write(&WRAPS, crate::diag_time::Slot::MemWrapSliceWrapsWait);
         if map
             .get(&at)
             .is_some_and(|w| w.len == len && w.handle == handle && w.base_offset == base_offset && w.gpu == gpu)
@@ -1140,12 +1314,14 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
                 note_grown_wrap(at);
             }
             drop(map);
+            let _a = crate::diag_time::phase(crate::diag_time::Slot::MemWrapSliceArrived);
             crate::descriptor::metal::wraps_arrived(at as u64, len as u64);
             return;
         }
     }
+    let _slow = crate::diag_time::phase(crate::diag_time::Slot::MemWrapSliceSlow);
     loop {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = crate::diag_time::write_held(&BUILDING, crate::diag_time::Slot::LockBuildingW, crate::diag_time::Slot::HoldBuildingW, crate::diag_time::Slot::HoldBuildingWWrap, crate::diag_time::locks::BUILDING_W);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         if map
             .get(&at)
@@ -1193,6 +1369,7 @@ pub(crate) fn wrap_slice(at: usize, len: usize, handle: Handle, base_offset: usi
 /// wrap already starts there with that length. Ranges overlapping older
 /// wraps replace them (the memory was released and committed again).
 pub(crate) fn wrap(at: usize, len: usize) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemWrap);
     let Some(m) = super::metal() else { return };
     if len == 0 {
         return;
@@ -1246,7 +1423,7 @@ pub(crate) fn wrap(at: usize, len: usize) {
         }
     }
     loop {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = crate::diag_time::write_held(&BUILDING, crate::diag_time::Slot::LockBuildingW, crate::diag_time::Slot::HoldBuildingW, crate::diag_time::Slot::HoldBuildingWWrap, crate::diag_time::locks::BUILDING_W);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         if map.get(&at).is_some_and(|w| w.len == len) {
             return;
@@ -1364,10 +1541,97 @@ pub(crate) static BUILDING: RwLock<()> = RwLock::new(());
 /// run everything submitted by then.
 static GRAVE: Mutex<VecDeque<(u64, Gone)>> = Mutex::new(VecDeque::new());
 
-/// What [`GRAVE`] keeps: a Metal object, or memory of ours to free.
+/// What [`GRAVE`] keeps: a Metal object (and its kind, for `reap=`), or
+/// memory of ours to free.
 enum Gone {
-    Object(super::Handle),
+    Object(super::Handle, Kind, u64),
     Memory(usize),
+}
+
+/// mac: what a buried object is, as its burier knows it
+/// (`crate::diag_mem::KINDS`' order): a host texture, a texture or
+/// texture-buffer view, a wrap or span of title memory, a buffer of ours
+/// (page tables, descriptor heaps, texback, alias), anything else (pipelines).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Texture = 0,
+    View = 1,
+    Wrap = 2,
+    Buffer = 3,
+    Other = 4,
+}
+
+/// mac: `reap`'s counters (`crate::diag_mem::Reap`): per kind
+/// released and ticks (the ticks with the timers on), drains, pinned put
+/// back, memories freed; the last drain's depth, age, lag; the largest depth
+/// and age since the 5-second line took them.
+static REAP_N: [AtomicU64; crate::diag_mem::KINDS] = [const { AtomicU64::new(0) }; crate::diag_mem::KINDS];
+static REAP_TICKS: [AtomicU64; crate::diag_mem::KINDS] = [const { AtomicU64::new(0) }; crate::diag_mem::KINDS];
+static REAP_MISC: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// mac: bytes in [`GRAVE`] by kind (what its burier said the
+/// object holds: a texture's `est_bytes`, a buffer's length, a wrap's
+/// length; views, pipelines and freed memory of ours 0).
+static GRAVE_BYTES: [AtomicU64; crate::diag_mem::KINDS] = [const { AtomicU64::new(0) }; crate::diag_mem::KINDS];
+/// mac: what the protections hold back (bytes): the release
+/// queue's due items a capped drain left (0), residency removals applied
+/// or queued but not committed (1, from the bridge at each present), what a
+/// capped eviction left over the hard budget (2).
+static HELD: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// mac: residency removals not committed yet (bytes; each present).
+pub(crate) fn note_pending_removals(bytes: u64) {
+    HELD[1].store(bytes, Ordering::Relaxed);
+}
+
+/// mac: bytes a capped eviction left over the hard budget.
+pub(crate) fn note_evict_over(bytes: u64) {
+    HELD[2].store(bytes, Ordering::Relaxed);
+}
+
+/// mac: everything the protections hold back (`MACBOX_HELD_LIMIT_MIB`'s measure).
+pub(crate) fn held_bytes() -> u64 {
+    HELD.iter().map(|h| h.load(Ordering::Relaxed)).sum()
+}
+
+/// mac: what the protections hold back outside the bridge (handed to
+/// it with each present for the lazy removal's share of the limit).
+pub(crate) fn held_outside_bridge() -> u64 {
+    HELD[0].load(Ordering::Relaxed) + HELD[2].load(Ordering::Relaxed)
+}
+
+/// mac: the release queue's bytes and the pending removals, which the
+/// eviction budget counts as still held while a protection is on.
+pub(crate) fn queued_bytes() -> u64 {
+    GRAVE_BYTES.iter().map(|b| b.load(Ordering::Relaxed)).sum::<u64>() + HELD[1].load(Ordering::Relaxed)
+}
+static REAP_GAUGE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static REAP_MAX: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// mac: `reap`'s counters now; `window` gives the largest depth and
+/// age since the last such call (and starts over) instead of the last ones.
+pub(crate) fn reap_counts(window: bool) -> crate::diag_mem::Reap {
+    let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    let mut r = crate::diag_mem::Reap {
+        n: REAP_N.each_ref().map(load),
+        ticks: REAP_TICKS.each_ref().map(load),
+        drains: load(&REAP_MISC[0]),
+        pinned: load(&REAP_MISC[1]),
+        memories: load(&REAP_MISC[2]),
+        depth: load(&REAP_GAUGE[0]),
+        age: load(&REAP_GAUGE[1]),
+        lag: load(&REAP_GAUGE[2]),
+        capped: load(&REAP_MISC[3]),
+        fallbacks: [load(&REAP_MISC[4]), load(&REAP_MISC[5]), load(&REAP_MISC[6])],
+        qbytes: GRAVE_BYTES.each_ref().map(load),
+        carry: load(&HELD[0]),
+        held: held_bytes(),
+        limit: crate::mem_caps::caps().held_limit,
+    };
+    if window {
+        r.depth = REAP_MAX[0].swap(0, Ordering::Relaxed);
+        r.age = REAP_MAX[1].swap(0, Ordering::Relaxed);
+    }
+    r
 }
 
 /// Frames a gone object waits before its release.
@@ -1375,26 +1639,37 @@ const GRAVE_FRAMES: u64 = 4;
 
 /// Releases `handle` once no list may still name it ([`GRAVE`]).
 pub(crate) fn bury(handle: super::Handle) {
+    bury_as(handle, Kind::Other, 0);
+}
+
+/// [`bury`] for an object of kind `kind` holding `bytes` (counted by kind).
+pub(crate) fn bury_as(handle: super::Handle, kind: Kind, bytes: u64) {
     // Named by a recorded segment or in-flight submission: released once none does.
     {
         let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = state.get_or_insert_with(PinState::default);
         if state.counts.contains_key(&handle) {
-            state.buried.insert(handle);
+            state.buried.insert(handle, (kind, bytes));
             return;
         }
     }
-    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((crate::frame::current(), Gone::Object(handle)));
+    to_grave(crate::frame::current(), handle, kind, bytes);
+}
+
+/// Queues an object in [`GRAVE`], counting its bytes.
+fn to_grave(frame: u64, handle: super::Handle, kind: Kind, bytes: u64) {
+    GRAVE_BYTES[kind as usize].fetch_add(bytes, Ordering::Relaxed);
+    GRAVE.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, Gone::Object(handle, kind, bytes)));
 }
 
 /// Releases a texture buffer view over title memory once no list may still name it.
 pub(crate) fn bury_view(handle: super::Handle) {
-    bury(handle);
+    bury_as(handle, Kind::View, 0);
 }
 
 /// Releases a wrap or span once no list may still name it.
 fn bury_wrap(w: &Wrap) {
-    bury(w.handle);
+    bury_as(w.handle, Kind::Wrap, w.len as u64);
 }
 
 /// Frees memory of ours at `at` (a `VirtualAlloc`) once no list may still
@@ -1409,7 +1684,7 @@ pub(crate) fn bury_memory(at: *mut u8) {
 #[derive(Default)]
 struct PinState {
     counts: std::collections::HashMap<super::Handle, u32>,
-    buried: std::collections::HashSet<super::Handle>,
+    buried: std::collections::HashMap<super::Handle, (Kind, u64)>,
 }
 
 static PIN_STATE: Mutex<Option<PinState>> = Mutex::new(None);
@@ -1463,8 +1738,8 @@ fn unpin_handles(handles: impl IntoIterator<Item = super::Handle>) {
                 *n -= 1;
                 if *n == 0 {
                     state.counts.remove(&h);
-                    if state.buried.remove(&h) {
-                        to_grave.push(h);
+                    if let Some(entry) = state.buried.remove(&h) {
+                        to_grave.push((h, entry));
                     }
                 }
             }
@@ -1474,9 +1749,8 @@ fn unpin_handles(handles: impl IntoIterator<Item = super::Handle>) {
         return;
     }
     let frame = crate::frame::current();
-    let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-    for h in to_grave {
-        grave.push_back((frame, Gone::Object(h)));
+    for (h, (kind, bytes)) in to_grave {
+        self::to_grave(frame, h, kind, bytes);
     }
 }
 
@@ -1599,8 +1873,21 @@ fn drain_deferred_ids() {
 /// a frame whose submitted work the GPU has run (it runs frames behind:
 /// waiting for all of it to be done, the grave never emptied).
 pub(crate) fn reap(frame: u64, last_serial: u64) {
-    if frame.is_multiple_of(30) && frame > 0 {
+    reap_with(crate::mem_caps::caps(), frame, last_serial);
+}
+
+/// [`reap`] under the switches `caps` (tests give their own).
+fn reap_with(caps: &crate::mem_caps::Caps, frame: u64, last_serial: u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::Reap);
+    // Every 30th frame both evictions, as before; mac: with
+    // `MACBOX_EVICT_MAX_PER_PASS`, also the texture pass on the frame after a
+    // capped one (`crate::mem_caps::evictions_due`).
+    let (textures, spans) = crate::mem_caps::evictions_due(caps, frame, super::texture::evict_again);
+    if textures {
+        let _t = crate::diag_time::scope(crate::diag_time::Slot::ReapEvictTextures);
         super::texture::evict_unused(frame);
+    }
+    if spans {
         evict_cold_spans(frame);
     }
     let Some(m) = super::metal() else { return };
@@ -1619,20 +1906,47 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     let mut popped = Vec::new();
     {
         let mut grave = GRAVE.lock().unwrap_or_else(|e| e.into_inner());
-        while grave.front().is_some_and(|&(at, _)| at + GRAVE_FRAMES <= finished) {
-            if let Some((_, item)) = grave.pop_front() {
-                popped.push(item);
+        // mac: the queue before the drain (relaxed stores).
+        let (depth, age) = (grave.len() as u64, grave.front().map_or(0, |&(at, _)| frame.saturating_sub(at)));
+        REAP_GAUGE[0].store(depth, Ordering::Relaxed);
+        REAP_GAUGE[1].store(age, Ordering::Relaxed);
+        REAP_GAUGE[2].store(frame.saturating_sub(finished), Ordering::Relaxed);
+        REAP_MAX[0].fetch_max(depth, Ordering::Relaxed);
+        REAP_MAX[1].fetch_max(age, Ordering::Relaxed);
+        // mac: `MACBOX_REAP_MAX_PER_FRAME` (off: no limit, every
+        // due item as before; on: at most that many, oldest first, the rest
+        // carried; everything due past the high-water mark or age limit).
+        // The carry never passes what `MACBOX_HELD_LIMIT_MIB` leaves after
+        // the bytes held elsewhere (`crate::mem_caps::drain`).
+        let other = HELD[1].load(Ordering::Relaxed) + HELD[2].load(Ordering::Relaxed);
+        let bytes = |g: &Gone| match g {
+            Gone::Object(_, _, b) => *b,
+            Gone::Memory(_) => 0,
+        };
+        let (left, fallback, carry) = crate::mem_caps::drain(caps, &mut grave, finished, GRAVE_FRAMES, other, bytes, &mut popped);
+        if caps.reap_max != 0 {
+            if left {
+                REAP_MISC[3].fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(f) = fallback {
+                REAP_MISC[4 + f as usize].fetch_add(1, Ordering::Relaxed);
+            }
+            HELD[0].store(carry, Ordering::Relaxed);
         }
     }
     if popped.is_empty() {
         return;
     }
+    REAP_MISC[0].fetch_add(1, Ordering::Relaxed);
+    let _release = crate::diag_time::scope(crate::diag_time::Slot::ReapRelease);
     let mut objects = Vec::new();
     let mut memories = Vec::new();
     for item in popped {
         match item {
-            Gone::Object(h) => objects.push(h),
+            Gone::Object(h, kind, bytes) => {
+                GRAVE_BYTES[kind as usize].fetch_sub(bytes, Ordering::Relaxed);
+                objects.push((h, kind, bytes));
+            }
             Gone::Memory(at) => memories.push(at),
         }
     }
@@ -1641,17 +1955,42 @@ pub(crate) fn reap(frame: u64, last_serial: u64) {
     if !objects.is_empty() {
         let mut state = PIN_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = state.get_or_insert_with(PinState::default);
-        objects.retain(|&h| {
+        let before = objects.len();
+        objects.retain(|&(h, kind, bytes)| {
             if state.counts.contains_key(&h) {
-                state.buried.insert(h);
+                state.buried.insert(h, (kind, bytes));
                 false
             } else {
                 true
             }
         });
+        if objects.len() < before {
+            REAP_MISC[1].fetch_add((before - objects.len()) as u64, Ordering::Relaxed);
+        }
     }
-    for handle in objects {
+    // mac: released per kind, and with the timers on their time
+    // (one clock read per release).
+    let timed = crate::diag_time::on();
+    let mut n = [0u64; crate::diag_mem::KINDS];
+    let mut ticks = [0u64; crate::diag_mem::KINDS];
+    let mut t0 = if timed { crate::diag_time::now() } else { 0 };
+    for (handle, kind, _) in objects {
         m.release(handle);
+        n[kind as usize] += 1;
+        if timed {
+            let t1 = crate::diag_time::now();
+            ticks[kind as usize] += t1.saturating_sub(t0);
+            t0 = t1;
+        }
+    }
+    for k in 0..crate::diag_mem::KINDS {
+        if n[k] != 0 {
+            REAP_N[k].fetch_add(n[k], Ordering::Relaxed);
+            REAP_TICKS[k].fetch_add(ticks[k], Ordering::Relaxed);
+        }
+    }
+    if !memories.is_empty() {
+        REAP_MISC[2].fetch_add(memories.len() as u64, Ordering::Relaxed);
     }
     for at in memories {
         // SAFETY: memory of ours, no longer read.
@@ -1670,6 +2009,7 @@ fn wait_for_gpu() {
 /// Waits until the GPU has finished submission token `token` (with the same
 /// error-state bailout as [`wait_for_gpu`]).
 pub(crate) fn wait_for_serial(token: u64) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::GpuWaitSerial);
     let Some(serial) = super::queue::serial_for_token(token) else { return };
     let Some(m) = super::metal() else { return };
     if m.completed() >= serial {
@@ -1741,11 +2081,12 @@ fn finish_removed(removed: Removed) {
 }
 
 pub(crate) fn unwrap(at: usize, len: usize) {
+    let _t = crate::diag_time::scope(crate::diag_time::Slot::MemUnwrap);
     if super::metal().is_none() {
         return;
     }
     let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
+        let _building = crate::diag_time::write_held(&BUILDING, crate::diag_time::Slot::LockBuildingW, crate::diag_time::Slot::HoldBuildingW, crate::diag_time::Slot::HoldBuildingWUnwrap, crate::diag_time::locks::BUILDING_W);
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
         remove_in(&mut map, at, len)
@@ -1817,37 +2158,64 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
 /// records the returned serial so any later reuse of the same physical page
 /// waits only if that serial is still running.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
+    let _t = crate::diag_time::probed(crate::diag_time::Slot::MemUnwrapDeferred);
+    unwrap_deferred_one(at, len)
+}
+
+/// mac: [`unwrap_deferred`] without its scope (the batch's
+/// single-range case calls it inside its own: `mem.unwrap_deferred` was
+/// counted twice there).
+fn unwrap_deferred_one(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
-    let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
+    let removed = unwrap_deferred_locked(|map| {
         let len = if len == 0 { map.get(&at).map_or(1, |w| w.len) } else { len };
-        remove_in(&mut map, at, len)
-    };
+        remove_in(map, at, len)
+    });
+    let _f = crate::diag_time::phase(crate::diag_time::Slot::MemUnwrapDeferredFinish);
     finish_deferred_removed(removed)
+}
+
+/// mac: `remove` under BUILDING.write and WRAPS.write, their waits
+/// and the removal timed into `mem.unwrap_deferred.*`; a take that removed
+/// nothing is counted (`.empty`, and `uwd=` of `crate::diag_maps`).
+fn unwrap_deferred_locked(remove: impl FnOnce(&mut BTreeMap<usize, Wrap>) -> Removed) -> Removed {
+    use crate::diag_time::{self as dt, Slot};
+    let _building = dt::write_held_building(&BUILDING, Slot::HoldBuildingW, Slot::HoldBuildingWUnwrapDeferred, Slot::MemUnwrapDeferredBuildingWait);
+    let mut map = dt::write(&WRAPS, Slot::MemUnwrapDeferredWrapsWait);
+    let r = dt::phase(Slot::MemUnwrapDeferredRemove);
+    let removed = remove(&mut map);
+    // The removal's own clock reads (MACBOX_DIAG_PHASES) give the empty
+    // take's time; without them it is counted with no time.
+    let took = r.finish();
+    if dt::on() {
+        let empty = removed.is_empty();
+        if empty {
+            dt::add_ticks(Slot::MemUnwrapDeferredEmpty, took.map_or(0, |(start, end)| end.saturating_sub(start)));
+        }
+        crate::diag_maps::unwrap_take(empty);
+    }
+    removed
 }
 
 /// Batched version of [`unwrap_deferred`] for an `XMemUnmap` spanning many
 /// physical-page views: acquires `BUILDING.write`, `WRAPS.write`, and
 /// `SPANS.write` once across all coalesced intervals instead of once per page.
 pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
+    let _t = crate::diag_time::probed(crate::diag_time::Slot::MemUnwrapDeferred);
     if ranges.is_empty() {
         return None;
     }
     if ranges.len() == 1 {
         let (at, len) = ranges[0];
-        return unwrap_deferred(at, len);
+        return unwrap_deferred_one(at, len);
     }
     super::metal()?;
     let intervals = coalesce_ranges(ranges);
     if intervals.is_empty() {
         return None;
     }
-    let removed = {
-        let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
-        let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        remove_intervals_in(&mut map, &intervals)
-    };
+    let removed = unwrap_deferred_locked(|map| remove_intervals_in(map, &intervals));
+    let _f = crate::diag_time::phase(crate::diag_time::Slot::MemUnwrapDeferredFinish);
     finish_deferred_removed(removed)
 }
 
@@ -1861,7 +2229,7 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
     let mut removed_wrap_ids: Vec<u64> = Vec::new();
     // Spans over any of the intervals go first (with their typed views).
     {
-        let mut spans = SPANS.write().unwrap_or_else(|e| e.into_inner());
+        let mut spans = crate::diag_time::write(&SPANS, crate::diag_time::Slot::MemRemoveSpansWait);
         let max_len = SPAN_MAX.load(Ordering::Relaxed) as usize;
         let mut gone: Vec<(usize, usize)> = Vec::new();
         for &(at, end) in intervals {
@@ -1880,7 +2248,10 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
                 {
                     removed.ids.push(id);
                 }
-                removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                {
+                    let _g = crate::diag_time::phase(crate::diag_time::Slot::MemRemoveWrapGone);
+                    removed.views.extend(crate::descriptor::metal::wrap_gone(w.wrap_id));
+                }
                 if w.owned {
                     removed.wraps.push(w);
                 }
@@ -1912,7 +2283,10 @@ fn remove_intervals_in(map: &mut BTreeMap<usize, Wrap>, intervals: &[(usize, usi
                 }
                 exposed = was_exposed;
             }
-            let views = crate::descriptor::metal::wrap_gone(w.wrap_id);
+            let views = {
+                let _g = crate::diag_time::phase(crate::diag_time::Slot::MemRemoveWrapGone);
+                crate::descriptor::metal::wrap_gone(w.wrap_id)
+            };
             let touched = w.touched.load(Ordering::Acquire);
             if touched || exposed || !views.is_empty() {
                 removed.needs_wait = true;
@@ -2246,6 +2620,49 @@ mod tests {
             assert!(c.sets[set_idx][1].lookup(c.stamp, 0x1020_0800, 0x1020_0900).is_none());
         });
         drop(g2);
+    }
+
+    #[test]
+    fn reap_with_a_cap_releases_due_objects_oldest_first_and_carries_the_rest() {
+        let name = "reap_with_a_cap_releases_due_objects_oldest_first_and_carries_the_rest";
+        let Some(m) = super::super::metal() else {
+            println!("SKIPPED {name}: no Metal bridge");
+            return;
+        };
+        let off = crate::mem_caps::Caps::from(|_| None);
+        let capped = crate::mem_caps::Caps::from(|n| (n == "MACBOX_REAP_MAX_PER_FRAME").then(|| "3".to_string()));
+        // Frames far past anything queued (and not a 30th frame): first drain what is due, uncapped.
+        let f0 = 30 * 1_000_000 + 1;
+        reap_with(&off, f0, 0);
+        let ours = |grave: &VecDeque<(u64, Gone)>| -> Vec<super::super::Handle> {
+            grave.iter().filter_map(|(at, g)| match g {
+                Gone::Object(h, _, _) if *at == f0 => Some(*h),
+                _ => None,
+            }).collect()
+        };
+        let handles: Vec<super::super::Handle> = (0..10).map(|_| m.new_buffer(4096).expect("buffer").handle).collect();
+        let (n0, capped0, bytes0) = (
+            REAP_N[Kind::Buffer as usize].load(Ordering::Relaxed),
+            REAP_MISC[3].load(Ordering::Relaxed),
+            GRAVE_BYTES[Kind::Buffer as usize].load(Ordering::Relaxed),
+        );
+        for &h in &handles {
+            to_grave(f0, h, Kind::Buffer, 4096);
+        }
+        assert_eq!(GRAVE_BYTES[Kind::Buffer as usize].load(Ordering::Relaxed), bytes0 + 10 * 4096);
+        // Not due before f0 + 4, capped or not.
+        reap_with(&capped, f0 + 3, 0);
+        assert_eq!(ours(&GRAVE.lock().unwrap()), handles);
+        // Then three a frame, oldest first, the rest carried in order.
+        for (step, frame) in (f0 + 4..f0 + 8).enumerate() {
+            reap_with(&capped, frame, 0);
+            let left = 10usize.saturating_sub(3 * (step + 1));
+            assert_eq!(ours(&GRAVE.lock().unwrap()), handles[10 - left..].to_vec(), "frame {frame}");
+            assert_eq!(HELD[0].load(Ordering::Relaxed), left as u64 * 4096, "carried bytes at frame {frame}");
+        }
+        assert_eq!(REAP_N[Kind::Buffer as usize].load(Ordering::Relaxed), n0 + 10);
+        assert_eq!(REAP_MISC[3].load(Ordering::Relaxed), capped0 + 3, "three drains left due objects behind");
+        assert_eq!(GRAVE_BYTES[Kind::Buffer as usize].load(Ordering::Relaxed), bytes0);
     }
 
     #[test]

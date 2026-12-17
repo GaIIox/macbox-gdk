@@ -61,11 +61,14 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_SCREEN_PASS_WAIT=<sec>` | Wait budget in seconds for full-screen pipelines (default `15`, `0` disables) |
 | `MACBOX_BVH_BUILDER=0\|1` | Toggle ray-tracing BVH builder execution (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_METAL_STATS=1\|2\|3` | Hardware Metal profiler (`1`: counters, `2`: GPU pass timings, `3`: per-pipeline compute timing) |
+| `MACBOX_METAL_AMORTIZE_VIEW_PRUNE=1` | Sweep a large placed-texture descriptor cache shard again only after it grows. Frame summaries with Metal stats report the sweep count and combined CPU milliseconds spent sweeping per rendered frame. Off by default. |
+| `MACBOX_METAL_CLEAN_VERIFY=1\|alternate` | Check previously zero texture pages against zero bytes before computing their hash, and skip upload planning after unchanged rechecks of fully initialized views. `alternate` repeats 30-second off/on/on/off blocks from the first presentation. A summary with `fast_verify_frames` between zero and `verify_frames` spans a transition. |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |
 | `MACBOX_METAL_SERIAL_COMPUTE=pipeline\|1\|0` | Compute encoder sync mode (default `pipeline`: concurrent within same pipeline, barrier on pipeline switch; `1`: strict serial; `0`: concurrent) |
 | `MACBOX_METAL_PER_CB_RESIDENCY=0` | Attach `MTLResidencySet` to `MTLCommandQueue` instead of per command buffer via `useResidencySet:` (default per-CB) |
+| `MACBOX_METAL_TEX_HEAPS=1` | Private textures in shared 32 MiB heaps again (default: each its own allocation, in the small residency set that also holds the wraps of title memory) |
 | `MACBOX_METAL_RT_COMPRESS=1` | Omit speculative `MTLTextureUsageShaderWrite` on pure render targets so Apple7–9 GPUs retain lossless TBDR render-target compression |
 | `MACBOX_METAL_FAST_IR=0\|1\|2` | Metal Shader Converter instrumentation level (`tools/macos/run.sh` defaults to `1`: drops loop-yield / redundant bounds checks while keeping LOD clamps, position invariance, and coherent views) |
 | `MACBOX_TRANSLATE_CLZERO=0\|1` | Toggle PE load-time translation of AMD `clzero` clear loops on hosts without `CLZERO` (auto-enabled on Rosetta / non-AMD hosts) |
@@ -76,7 +79,15 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_UAV_SIZE_LEVEL0=0\|1` | Query mip level 0 for writable image dimensions on Metal (`tools/macos/run.sh` defaults to `1`) |
 | `MACBOX_AUDIO_FOLLOW_DEFAULT=0` | Pin CoreAudio render streams to the startup `AudioDeviceID` (`kAudioUnitSubType_HALOutput`) instead of following macOS default output changes (`kAudioUnitSubType_DefaultOutput`) |
 | `MACBOX_METAL_COMPILER_JOBS=1..16` | Concurrent Metal compiler requests (default `4`) |
+| `MACBOX_EFFICIENCY_MODE=1` | Keep Windows process power-throttling (`EXECUTION_SPEED` / EcoQoS) enabled instead of opting out at startup |
+| `MACBOX_PROCESS_PRIORITY=normal` | Keep normal Windows process priority instead of elevating to `ABOVE_NORMAL_PRIORITY_CLASS` |
+| `MACBOX_APU_ASYNC=0` | Decode `XApu` Opus commands synchronously on the caller's thread instead of the default 4-worker sharded async pool (`MACBOX_APU_WORKERS=<n>` sets worker count, up to 8) |
+| `MACBOX_DSP_ASYNC=0` | Compute `chad.dll` mono DSP convolutions synchronously on the caller's thread instead of the default dedicated async DSP worker |
+| `MACBOX_AUDIO_PRIORITY=0` | Disable `THREAD_PRIORITY_HIGHEST` and macOS Mach scheduling promotion (`THREAD_TIME_CONSTRAINT_POLICY` for the audio mixer, `THREAD_PRECEDENCE_POLICY` for APU/DSP/XMA workers; set `MACBOX_AUDIO_RT=0` to disable only the real-time policy) |
+| `MACBOX_AUDIO_DIAG=1` | Log per-2.5 s audio mixer rate (`XApuGetResultCount` Hz), Opus/DSP timings, and audio thread priority elevation status |
 | `MACBOX_KEYS=<spec>` | Timed key presses (`<sec>:<Key>[:<hold_sec>],...`, e.g. `16:Enter:0.4`) |
+| `MACBOX_PROFILE=<file>` | In-process sampler of the process's threads (x86 instruction pointers and stacks, as Mac samplers cannot see under Rosetta); report every `MACBOX_PROFILE_WRITE` s to `<file>`. Switches and the exception-safety rule: module docs of `crates/gdk-gpu/src/profile.rs`. `tools/macos/run.sh` turns a `/...` path into `Z:\...`. Name `gdk-run.exe` addresses with `tools/macos/symbolize-profile.sh` |
+| `MACBOX_PROFILE_STALL_MS=<ms>` | With `MACBOX_PROFILE`: each Metal frame at least this long (default `150`, `0` off) gets a section in `<file>.stalls`: what every watched thread did in that frame's window (shares by state and code, top functions and stacks, a timeline, waits, looks left out, and which thread last called `ExecuteCommandLists` / `PresentX`). Long frames within 0.5 s share one window (up to 3 s); at most one section every `MACBOX_PROFILE_STALL_GAP` s (default `2`); `MACBOX_PROFILE_STALL_KEEP` s of samples kept (default `6`). For stalls: `MACBOX_PROFILE_THREADS='title,title-main,macbox metal submit' MACBOX_PROFILE_MS=2` (the title's threads and our submit worker, not the audio threads) |
 | `MACBOX_LOG=<level>` | Log verbosity (`warn`, `info`, `debug`) |
 | `MACBOX_DIAGNOSTICS=1` | Build `tools/macos/run.sh` with the `diagnostics` Cargo feature |
 
