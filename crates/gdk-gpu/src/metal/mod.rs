@@ -266,11 +266,12 @@ impl Metal {
     }
 
     /// A compute pipeline from a DXIL container that carries its root
-    /// signature.
-    pub(crate) fn compute_pipeline(&self, dxil: &[u8]) -> Result<ComputePipeline, String> {
+    /// signature; `bounds` keeps the converter's bounds checks at any
+    /// `MACBOX_METAL_FAST_IR` level.
+    pub(crate) fn compute_pipeline(&self, dxil: &[u8], bounds: bool) -> Result<ComputePipeline, String> {
         let _t = crate::diag_time::scope(crate::diag_time::Slot::BridgePipeline);
         let mut a = PipelineArgs {
-            kind: 0,
+            kind: u64::from(bounds) << 32,
             dxil: dxil.as_ptr() as u64,
             len: dxil.len() as u64,
             ok: 0,

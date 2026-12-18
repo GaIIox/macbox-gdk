@@ -2345,6 +2345,35 @@ extern "system" fn barrier_groups(this: This, _count: u32, _groups: *const u8) {
     barrier(this, 0, std::ptr::null());
 }
 
+/// The width of each channel of an integer view format, for its clear
+/// values; 32 for formats that aren't 8-, 16- or 10:10:10:2-bit integers.
+fn integer_channel_bits(view_format: u64) -> [u32; 4] {
+    match view_format {
+        format::mtl::R8_UINT | format::mtl::RG8_UINT | format::mtl::RGBA8_UINT | format::mtl::R8_SINT
+        | format::mtl::RG8_SINT | format::mtl::RGBA8_SINT => [8; 4],
+        format::mtl::R16_UINT | format::mtl::RG16_UINT | format::mtl::RGBA16_UINT | format::mtl::R16_SINT
+        | format::mtl::RG16_SINT | format::mtl::RGBA16_SINT => [16; 4],
+        format::mtl::RGB10A2_UINT => [10, 10, 10, 2],
+        _ => [32; 4],
+    }
+}
+
+/// The words a partial clear writes for `colour` in a view of `view_format`:
+/// the float's bits for float and normalized formats (`type_off` 0), and for
+/// unsigned (1) and signed (2) integers the closest value in each channel's
+/// range (D3D11.3 5.2.3.1, [`crate::int_clear`]).
+fn clear_words(view_format: u64, type_off: u64, colour: [f32; 4]) -> [u32; 4] {
+    // MACBOX_INT_CLEAR (default on): convert float clear colours to the closest
+    // integer value (D3D11.3 5.2.3.1) so a +inf clear on an integer target lands.
+    static INT_CLEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *INT_CLEAR.get_or_init(|| std::env::var("MACBOX_INT_CLEAR").map(|v| v != "0").unwrap_or(true));
+    let bits = integer_channel_bits(view_format);
+    match type_off {
+        1 if enabled => std::array::from_fn(|i| crate::int_clear::unsigned(colour[i], bits[i])),
+        2 if enabled => std::array::from_fn(|i| crate::int_clear::signed(colour[i], bits[i]) as u32),
+        _ => colour.map(f32::to_bits),
+    }
+}
 extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], count: u32, rects: *const super::Rect) {
     let _t = crate::diag_time::scope(crate::diag_time::Slot::ListClear);
     let Some(record) = crate::descriptor::rtv_record(handle) else { return };
@@ -2390,11 +2419,7 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
                         | format::mtl::RGBA16_SINT | format::mtl::RGBA32_SINT => 2,
                         _ => 0,
                     };
-                    let vals = match type_off {
-                        1 => colour.map(|c| c as u32),
-                        2 => colour.map(|c| (c as i32) as u32),
-                        _ => colour.map(f32::to_bits),
-                    };
+                    let vals = clear_words(view_format, type_off, colour);
                     let z_param = if kind == crate::metal::texture::kind::THREE {
                         u64::from(slice_count) | (u64::from(first) << 32)
                     } else {
@@ -3678,6 +3703,22 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn partial_clears_of_integer_views_take_the_closest_value_in_each_channel() {
+        use super::clear_words;
+        use crate::metal::format::mtl;
+        assert_eq!(clear_words(mtl::RGBA8_UINT, 1, [300.0, 1.5, -1.0, f32::INFINITY]), [255, 2, 0, 255]);
+        assert_eq!(clear_words(mtl::RGB10A2_UINT, 1, [2000.0, 0.5, 2.5, 7.0]), [1023, 0, 2, 3]);
+        assert_eq!(clear_words(mtl::RG16_SINT, 2, [-40000.0, 40000.0, -1.5, 0.0]), [-32768i32 as u32, 32767, -2i32 as u32, 0]);
+        assert_eq!(clear_words(mtl::R32_UINT, 1, [f32::INFINITY, f32::NAN, 2.5, 0.0]), [u32::MAX, 0, 2, 0]);
+        assert_eq!(
+            clear_words(mtl::RGBA32_SINT, 2, [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, -2.5]),
+            [0, i32::MIN as u32, i32::MAX as u32, -2i32 as u32]
+        );
+        // Float formats keep the float's bits.
+        assert_eq!(clear_words(mtl::RGBA16_FLOAT, 0, [1.0, -0.5, 2.5, 0.0]), [1.0f32, -0.5, 2.5, 0.0].map(f32::to_bits));
+    }
+
     use super::*;
     use super::super::CopyLocation;
     use crate::resource::{PlacedFootprint, buffer_bytes, test_buffer, test_texture, texture_memory};
@@ -3907,7 +3948,7 @@ mod tests {
             flags: RootLayout::flags_for(true),
         };
         let container = with_root_signature(ROOT_VIEW, &layout.serialize()).expect("container");
-        let pipeline = match m.compute_pipeline(&container) {
+        let pipeline = match m.compute_pipeline(&container, false) {
             Ok(p) => p,
             Err(e) if e.contains("MACBOX_MSC_LIB") => {
                 println!("SKIPPED {name}: {e}");

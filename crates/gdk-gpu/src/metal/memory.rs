@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use super::Handle;
 
@@ -274,18 +274,37 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
     }
 }
 
+/// `MACBOX_ROOT_VIEW_MB`: the largest title buffer a root view spans whole,
+/// in MiB (32 by default, as before); larger buffers get a two-chunk window.
+/// Read once, on first use.
+fn root_view_max_buf() -> u64 {
+    static MAX_BUF: OnceLock<u64> = OnceLock::new();
+    *MAX_BUF.get_or_init(|| {
+        let mb = std::env::var("MACBOX_ROOT_VIEW_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&m| m > 0)
+            .unwrap_or(32);
+        if mb != 32 {
+            tracing::info!(root_view_mb = mb, "metal: root views span whole title buffers up to this size (MACBOX_ROOT_VIEW_MB)");
+        }
+        mb << 20
+    })
+}
+
 /// Translates `va` for a root SRV/UAV bound through a descriptor-heap pair:
 /// if adjacent mapped wraps continue past `va`'s wrap (e.g. 64 KiB XMem
 /// physical-page views of a larger vertex/compute buffer), spans the
-/// contiguous mapped run (up to the enclosing title buffer or a 16–32 MiB
-/// aligned window, stopping at any unmapped gap) and ensures the span has a
-/// heap pair slot (`Place::id`).
+/// contiguous mapped run (up to the enclosing title buffer when it is at most
+/// `MACBOX_ROOT_VIEW_MB` MiB — 32 by default — else a two-chunk aligned
+/// window, stopping at any unmapped gap) and ensures the span has a heap pair
+/// slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
     const CHUNK: u64 = 16 << 20;
-    const MAX_BUF: u64 = 32 << 20;
+    let max_buf = root_view_max_buf();
     let buf = crate::shadow::buffer_holding(va, 1);
     let (lo_limit, hi_limit) = match buf {
-        Some((start, len)) if len <= MAX_BUF => (start as usize, start.saturating_add(len) as usize),
+        Some((start, len)) if len <= max_buf => (start as usize, start.saturating_add(len) as usize),
         Some((start, len)) => {
             let end = start.saturating_add(len);
             let lo = (va & !(CHUNK - 1)).max(start);

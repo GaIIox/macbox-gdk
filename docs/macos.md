@@ -65,12 +65,16 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_METAL_CLEAN_VERIFY=1\|alternate` | Check previously zero texture pages against zero bytes before computing their hash, and skip upload planning after unchanged rechecks of fully initialized views. `alternate` repeats 30-second off/on/on/off blocks from the first presentation. A summary with `fast_verify_frames` between zero and `verify_frames` spans a transition. |
 | `MACBOX_METAL_FPS_OVERLAY=0` | Disable the Metal present FPS HUD overlay |
 | `MACBOX_METAL_CACHE=<dir>` | Override sharded `MTLBinaryArchive` cache directory |
+| `MACBOX_METAL_ARCHIVE_SEAL=0\|1` | `1` (default): a `MTLBinaryArchive` shard whose serialization fails gets a `<shard>.sealed` marker; it is still read for cache hits but never reopened for writing, so later launches save new pipelines of its kind to the next shard instead of failing on the same entry every run. `0` restores reopening the newest shard under the size limit |
 | `MACBOX_METAL_NO_CACHE=1` | Disable `MTLBinaryArchive` persistence |
 | `MACBOX_METAL_SERIAL_COMPUTE=pipeline\|1\|0` | Compute encoder sync mode (default `pipeline`: concurrent within same pipeline, barrier on pipeline switch; `1`: strict serial; `0`: concurrent) |
 | `MACBOX_METAL_PER_CB_RESIDENCY=0` | Attach `MTLResidencySet` to `MTLCommandQueue` instead of per command buffer via `useResidencySet:` (default per-CB) |
 | `MACBOX_METAL_TEX_HEAPS=1` | Private textures in shared 32 MiB heaps again (default: each its own allocation, in the small residency set that also holds the wraps of title memory) |
 | `MACBOX_METAL_RT_COMPRESS=1` | Omit speculative `MTLTextureUsageShaderWrite` on pure render targets so Apple7–9 GPUs retain lossless TBDR render-target compression |
 | `MACBOX_METAL_FAST_IR=0\|1\|2` | Metal Shader Converter instrumentation level (`tools/macos/run.sh` defaults to `1`: drops loop-yield / redundant bounds checks while keeping LOD clamps, position invariance, and coherent views) |
+| `MACBOX_METAL_BOUNDS_SHADERS=<hash>[,<hash>...]\|\*` | Compute shaders (the first 16 hex digits of the BLAKE3 hash of the title's shader container) that keep the converter's bounds checks at any `MACBOX_METAL_FAST_IR` level, for programs that read past a buffer's end and need D3D12's zeros there; `*` = every compute shader |
+| `MACBOX_INT_CLEAR=0\|1` | `1` (default): convert float render-target clear colours to the closest integer value per channel (D3D11.3 5.2.3.1) so a `+inf` clear on an integer target lands instead of leaving raw float bits; `0` writes the raw bits |
+| `MACBOX_ROOT_VIEW_MB=<n>` | Largest title buffer (MiB, default 32) a root SRV/UAV view spans whole; larger buffers get a two-chunk aligned window. Raise to 64 for titles whose interior lighting reads past a 32 MiB buffer |
 | `MACBOX_TRANSLATE_CLZERO=0\|1` | Toggle PE load-time translation of AMD `clzero` clear loops on hosts without `CLZERO` (auto-enabled on Rosetta / non-AMD hosts) |
 | `MACBOX_REWRITE_TRAPS=0` | Keep emulating trapped AMD-only instructions instead of rewriting each site at its first trap (`monitorx`, `mwaitx`, `rdpru`, single `clwb`, `insertq`; default on) |
 | `MACBOX_FAST_MATH=0\|1` | Toggle fast-math lowering in `gdk-shader` (`tools/macos/run.sh` defaults to `1`) |

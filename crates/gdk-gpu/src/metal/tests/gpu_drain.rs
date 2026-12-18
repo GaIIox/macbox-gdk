@@ -38,7 +38,7 @@ fn pipelines(m: &Metal) -> (super::ComputePipeline, super::ComputePipeline) {
     .serialize();
     let pipeline = |code| {
         let container = with_root_signature(code, &layout).expect("shader container");
-        m.compute_pipeline(&container).unwrap_or_else(|e| panic!("compute pipeline: {e}"))
+        m.compute_pipeline(&container, false).unwrap_or_else(|e| panic!("compute pipeline: {e}"))
     };
     (pipeline(PRODUCER), pipeline(COUNT))
 }

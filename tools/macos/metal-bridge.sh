@@ -206,7 +206,7 @@ static void bt_report(double seconds)
 }
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 30
+#define ABI 31
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -672,6 +672,10 @@ static int write_archive_loaded[ARCHIVE_KINDS];
 static int write_shard_idx[ARCHIVE_KINDS];
 static dispatch_queue_t archive_save_queue;
 static _Atomic u64 archive_dirty_count[ARCHIVE_KINDS], archive_save_scheduled, archive_pending;
+// Adds waiting to be replayed onto the next shard when the current one is
+// poisoned, and the seal/replay state (MACBOX_METAL_ARCHIVE_SEAL, default on).
+static NSMutableArray *archive_dirty_adds[ARCHIVE_KINDS];
+static int archive_fail_next_save, archive_replaying;
 static _Atomic u64 archive_hits, archive_misses;
 // Shards read at init, shards written to disk, and failures registering a
 // pipeline, serializing a shard or moving it into place (`archive_stats`).
@@ -696,6 +700,43 @@ static NSString *archive_shard_path(int kind, int idx)
     }
     if (idx <= 0) return [archive_root stringByAppendingPathComponent:@"pipelines.metallib"];
     return [archive_root stringByAppendingPathComponent:[NSString stringWithFormat:@"pipelines-%02d.metallib", idx]];
+}
+
+// MACBOX_METAL_ARCHIVE_SEAL (default on): a shard that fails to serialize is
+// marked `.sealed` and never reopened, so a poisoned vertex-only shard cannot
+// corrupt the next launch; new adds roll over to the next free shard.
+static int archive_seal_on(void)
+{
+    static _Atomic int state;
+    int s = atomic_load(&state);
+    if (s == 0) {
+        const char *v = getenv("MACBOX_METAL_ARCHIVE_SEAL");
+        s = (!v || v[0] != '0' || v[1]) ? 1 : -1;
+        atomic_store(&state, s);
+    }
+    return s > 0;
+}
+
+static BOOL archive_sealed(NSString *path)
+{
+    if (!path) return NO;
+    NSString *marker = [path.stringByDeletingPathExtension stringByAppendingPathExtension:@"sealed"];
+    struct stat st;
+    return lstat(marker.fileSystemRepresentation, &st) == 0;
+}
+
+// The next shard index that is not sealed and not already on disk, so a poisoned
+// shard is skipped on the next launch.
+static int archive_next_write_shard(int kind, int from)
+{
+    for (int idx = from; idx < ARCHIVE_MAX_SHARDS; idx++) {
+        NSString *path = archive_shard_path(kind, idx);
+        if (archive_sealed(path)) continue;
+        struct stat st;
+        if (lstat(path.fileSystemRepresentation, &st) == 0 && st.st_size > 0) continue;
+        return idx;
+    }
+    return from;
 }
 
 // Rate-limited: the first few archive write failures of each kind.
@@ -840,7 +881,13 @@ static void save_archive_kind_on_queue(int kind)
     NSURL *tmp_url = [NSURL fileURLWithPath:tmp];
     NSError *err = nil;
     u64 bt = bt_begin();
-    BOOL saved = [write_archive[kind] serializeToURL:tmp_url error:&err];
+    BOOL saved = NO;
+    if (archive_fail_next_save) {
+        archive_fail_next_save = 0;
+        err = [NSError errorWithDomain:@"macbox" code:1 userInfo:@{NSLocalizedDescriptionKey: @"injected save failure"}];
+    } else {
+        saved = [write_archive[kind] serializeToURL:tmp_url error:&err];
+    }
     bt_end(BT_ARCHIVE_SAVE, bt);
     if (!saved) {
         archive_warn(&archive_save_failures, "serialization", tmp, err.localizedDescription.UTF8String);
@@ -848,14 +895,49 @@ static void save_archive_kind_on_queue(int kind)
         if (is_transient_compiler_error(err)) {
             atomic_fetch_add(&archive_dirty_count[kind], dirty);
         } else {
-            // Reset a poisoned write archive so future pipelines still serialize cleanly.
+            // Reset a poisoned write archive so future pipelines still serialize cleanly,
+            // and seal it so the next launch does not reopen it for writing.
+            NSString *poisoned = write_archive_path[kind];
+            // The adds since the last save go to the new shard, so they are not lost.
+            NSArray *pending = [archive_dirty_adds[kind] copy];
+            [archive_dirty_adds[kind] removeAllObjects];
             write_archive[kind] = nil;
             write_archive_loaded[kind] = 0;
+            if (archive_seal_on()) {
+                NSString *marker = [poisoned stringByAppendingString:@".sealed"];
+                int fd = external_cache_path(marker) ? open(marker.fileSystemRepresentation, O_CREAT | O_WRONLY, 0644) : -1;
+                if (fd >= 0) close(fd);
+            }
             if (write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-                write_shard_idx[kind]++;
+                write_shard_idx[kind] = archive_seal_on() ? archive_next_write_shard(kind, write_shard_idx[kind] + 1)
+                                                          : write_shard_idx[kind] + 1;
                 write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
             }
+            if (archive_seal_on())
+                fprintf(stderr, "macbox_metal: binary archive %s sealed after a serialization failure; new pipelines of its kind go to %s\n",
+                        poisoned.lastPathComponent.UTF8String ?: "?", write_archive_path[kind].lastPathComponent.UTF8String ?: "?");
+            if (!archive_replaying && pending.count) {
+                archive_replaying = 1;
+                ensure_write_archive_on_queue(kind);
+                if (write_archive[kind]) {
+                    for (void (^add_fn)(id<MTLBinaryArchive>, NSString *) in pending) {
+                        add_fn(write_archive[kind], write_archive_path[kind]);
+                        [archive_dirty_adds[kind] addObject:add_fn];
+                    }
+                    atomic_store(&archive_dirty_count[kind], pending.count);
+                    save_archive_kind_on_queue(kind);
+                }
+                archive_replaying = 0;
+            }
         }
+        return;
+    }
+    // A save reported as done can leave no file (seen as the process exits):
+    // keep the shard as it is and save these pipelines again later.
+    if (file_size_bytes(tmp) == 0) {
+        archive_warn(&archive_save_failures, "serialization (no file written)", write_archive_path[kind], "will retry");
+        unlink(tmp.UTF8String);
+        atomic_fetch_add(&archive_dirty_count[kind], dirty);
         return;
     }
     if (rename(tmp.UTF8String, write_archive_path[kind].UTF8String) != 0) {
@@ -864,8 +946,10 @@ static void save_archive_kind_on_queue(int kind)
         return;
     }
     atomic_fetch_add(&archive_shards_written, 1);
+    [archive_dirty_adds[kind] removeAllObjects];
     if (file_size_bytes(write_archive_path[kind]) >= ARCHIVE_SHARD_MAX_BYTES && write_shard_idx[kind] < ARCHIVE_MAX_SHARDS) {
-        write_shard_idx[kind]++;
+        write_shard_idx[kind] = archive_seal_on() ? archive_next_write_shard(kind, write_shard_idx[kind] + 1)
+                                                  : write_shard_idx[kind] + 1;
         write_archive_path[kind] = archive_shard_path(kind, write_shard_idx[kind]);
         MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
         write_archive[kind] = [device newBinaryArchiveWithDescriptor:bd error:&err];
@@ -918,6 +1002,8 @@ static void enqueue_archive_add(int kind, void (^add_fn)(id<MTLBinaryArchive>, N
             ensure_write_archive_on_queue(kind);
             if (write_archive[kind]) {
                 add_fn(write_archive[kind], write_archive_path[kind]);
+                if (!archive_dirty_adds[kind]) archive_dirty_adds[kind] = [NSMutableArray new];
+                [archive_dirty_adds[kind] addObject:add_fn];
                 mark_archive_dirty_on_queue(kind);
             }
         }
@@ -1611,7 +1697,7 @@ static void mfx_fg_init(void);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
-struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers; char cache[1024]; char name[64]; char err[128]; };
+struct init_args { u64 abi, ok, completion, errors, gpu_ns, max_buffer, working_set, unified, max_samplers, test_hooks; char cache[1024]; char name[64]; char err[128]; };
 static NTSTATUS init(void *p)
 {
     struct init_args *a = p;
@@ -1621,6 +1707,8 @@ static NTSTATUS init(void *p)
             a->abi = ABI;
             return 0;
         }
+        // Test switch (bit 0): the next shard save fails once, to test the replay.
+        archive_fail_next_save = (a->test_hooks & 1) != 0;
         if (!device) {
             device = MTLCreateSystemDefaultDevice();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
@@ -4531,6 +4619,61 @@ static float as_float(u64 bits)
     return f;
 }
 
+// Whether an integer pixel format's channels are signed, and how wide each
+// is; 0 for a format that isn't an integer colour format.
+static int integer_channels(MTLPixelFormat f, int *is_signed, int bits[4])
+{
+    int b;
+    switch (f) {
+    case MTLPixelFormatR8Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRGBA8Uint: b = 8; *is_signed = 0; break;
+    case MTLPixelFormatR8Sint: case MTLPixelFormatRG8Sint: case MTLPixelFormatRGBA8Sint: b = 8; *is_signed = 1; break;
+    case MTLPixelFormatR16Uint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRGBA16Uint: b = 16; *is_signed = 0; break;
+    case MTLPixelFormatR16Sint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA16Sint: b = 16; *is_signed = 1; break;
+    case MTLPixelFormatR32Uint: case MTLPixelFormatRG32Uint: case MTLPixelFormatRGBA32Uint: b = 32; *is_signed = 0; break;
+    case MTLPixelFormatR32Sint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA32Sint: b = 32; *is_signed = 1; break;
+    case MTLPixelFormatRGB10A2Uint:
+        *is_signed = 0; bits[0] = bits[1] = bits[2] = 10; bits[3] = 2;
+        return 1;
+    default:
+        return 0;
+    }
+    bits[0] = bits[1] = bits[2] = bits[3] = b;
+    return 1;
+}
+
+// A float clear value for an integer channel, as the double Metal is given:
+// the closest value in the channel's range, ties to even, NaN as 0 (D3D11.3
+// functional spec 5.2.3.1, 3.2.2 and 5.2.3.3; `int_clear.rs` on the Rust
+// side). Given the raw floats, the conversion seen here (x86_64 under
+// Rosetta) truncates fractions and wraps or saturates out-of-range values by
+// format: -1 cleared a UINT32 target to all ones, +inf a SINT32 target to its
+// minimum. The rounding uses floor, so it doesn't depend on the thread's
+// rounding mode.
+static double integer_clear_value(float v, int is_signed, int bits)
+{
+    double hi = is_signed ? ldexp(1.0, bits - 1) - 1.0 : ldexp(1.0, bits) - 1.0;
+    double lo = is_signed ? -ldexp(1.0, bits - 1) : 0.0;
+    if (isnan(v)) return 0.0;
+    if (isinf(v)) return v > 0 ? hi : lo;
+    double f = floor((double)v), d = (double)v - f; // exact for any float
+    double r = d > 0.5 ? f + 1.0 : d < 0.5 ? f : (fmod(f, 2.0) == 0.0 ? f : f + 1.0);
+    return r < lo ? lo : r > hi ? hi : r;
+}
+
+// MACBOX_INT_CLEAR (default on): convert float clear colours to the closest
+// integer value so a +inf clear on an integer target lands. "0" disables.
+static int int_clear_on(void)
+{
+    static _Atomic int state;
+    int s = atomic_load(&state);
+    if (s == 0) {
+        const char *v = getenv("MACBOX_INT_CLEAR");
+        s = (!v || v[0] != '0' || v[1]) ? 1 : -1;
+        atomic_store(&state, s);
+    }
+    return s > 0;
+}
+
 // The stages a fence or barrier waits for or covers in a render pass.
 static const MTLRenderStages ALL_RENDER = MTLRenderStageVertex | MTLRenderStageFragment | MTLRenderStageObject | MTLRenderStageMesh;
 
@@ -5343,7 +5486,16 @@ static NTSTATUS submit(void *p)
                     else d.slice = c[1] >> 16 & 0xffff;
                     d.loadAction = loads[(c[2] & 0xff) % 3];
                     d.storeAction = stores[(c[2] >> 8 & 0xff) % 2];
-                    d.clearColor = MTLClearColorMake(as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32));
+                    float cc[4] = {as_float(c[3]), as_float(c[3] >> 32), as_float(c[4]), as_float(c[4] >> 32)};
+                    int is_signed = 0, bits[4];
+                    if (int_clear_on() && integer_channels(ct.pixelFormat, &is_signed, bits)) {
+                        d.clearColor = MTLClearColorMake(integer_clear_value(cc[0], is_signed, bits[0]),
+                                                         integer_clear_value(cc[1], is_signed, bits[1]),
+                                                         integer_clear_value(cc[2], is_signed, bits[2]),
+                                                         integer_clear_value(cc[3], is_signed, bits[3]));
+                    } else {
+                        d.clearColor = MTLClearColorMake(cc[0], cc[1], cc[2], cc[3]);
+                    }
                 }
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
